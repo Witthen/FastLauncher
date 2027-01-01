@@ -456,9 +456,30 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
                 Toast.makeText(this,"Conecta la TV y el móvil a la misma red local",Toast.LENGTH_LONG).show(); return;
             }
         }
-        new android.app.AlertDialog.Builder(this).setTitle("Mando móvil")
-            .setMessage("En el navegador del móvil, abre: \n" + mobileRemote.getUrl() +
-                "\nPIN: " + mobileRemote.getPin() + "\n\nSolo en una red de confianza y dentro de FastLauncher. Pulsa Listo con el mando de la TV.")
+        LinearLayout pairing = new LinearLayout(this);
+        pairing.setOrientation(LinearLayout.VERTICAL);
+        pairing.setGravity(Gravity.CENTER_HORIZONTAL);
+        int pad = (int)(16*density);
+        pairing.setPadding(pad,pad,pad,pad);
+        TextView instructions = new TextView(this);
+        instructions.setText("Escanea el QR con la cámara o abre en el navegador:\n" + mobileRemote.getUrl() +
+                "\nPIN: " + mobileRemote.getPin() + "\nUsa solo una red privada de confianza. Pulsa Listo con el mando físico.");
+        instructions.setTextSize(16);
+        instructions.setGravity(Gravity.CENTER);
+        pairing.addView(instructions);
+        try {
+            int side = 256;
+            com.google.zxing.common.BitMatrix matrix = new com.google.zxing.qrcode.QRCodeWriter().encode(
+                mobileRemote.getUrl(), com.google.zxing.BarcodeFormat.QR_CODE, side, side);
+            int[] pixels = new int[side*side];
+            for (int y=0;y<side;y++) for (int x=0;x<side;x++) pixels[y*side+x] = matrix.get(x,y) ? Color.BLACK : Color.WHITE;
+            ImageView qr = new ImageView(this);
+            qr.setImageBitmap(android.graphics.Bitmap.createBitmap(pixels,side,side,android.graphics.Bitmap.Config.ARGB_8888));
+            qr.setContentDescription("Código QR para abrir el mando móvil");
+            int size = (int)(156*density);
+            pairing.addView(qr,new LinearLayout.LayoutParams(size,size));
+        } catch (Exception ignored) { /* URL visible as fallback */ }
+        new android.app.AlertDialog.Builder(this).setTitle("Mando móvil").setView(pairing)
             .setPositiveButton("Listo",null).setNegativeButton("Detener",(d,w)->stopRemote()).show();
     }
     private void stopRemote() {

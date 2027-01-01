@@ -12,8 +12,8 @@ Launcher ligero de Android TV / Google TV (Android 8+). Interfaz de TV, mando D-
 
 ## Usar el móvil como mando
 1. TV y móvil en la misma red Wi-Fi/Ethernet privada, de confianza.
-2. En FastLauncher, abre Herramientas → Mando móvil. Aparecen una dirección local y PIN de seis cifras.
-3. En Safari/Chrome del móvil, abre esa dirección y escribe el PIN. Pulsa Listo con el mando físico para cerrar el cuadro de la TV.
+2. En FastLauncher, abre Herramientas → Mando móvil. Aparecen un QR, una dirección local y PIN de seis cifras.
+3. Escanea el QR con la cámara o abre la dirección en Safari/Chrome; escribe el PIN. Pulsa Listo con el mando físico para cerrar el cuadro de la TV.
 4. Usa flechas, OK, Atrás y el campo de búsqueda del móvil. El mando controla únicamente FastLauncher (no escribe dentro de Netflix, YouTube ni otras apps).
 5. El servidor se cierra al salir del launcher, detenerlo o expirar la sesión. PIN válido 5 minutos; sesión inactiva 15 minutos. HTTP local sin cifrar: no exponer a internet, no usar en redes públicas.
 
@@ -42,4 +42,5 @@ El workflow de Actions genera un APK debug de prueba; no es una release estable 
 
 ## Pruebas
 `powershell -ExecutionPolicy Bypass -File tests/test-mobile-remote.ps1`: pruebas de protocolo HTTP local con sockets reales y stubs de Android. No simulan el hardware de TV.
+`python -B tools/test_safe_install.py`: pruebas simuladas del instalador y restauración.
 Consulta el workflow Android para el resultado de compilación y lint.
