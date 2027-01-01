@@ -1,9 +1,4 @@
-# Extras de fabricante Vestel / MediaTek (ademas de perfiles/_base).
-# No incluye apps de usuario. No toca el sintonizador Live TV.
-
+# Candidatos no esenciales de Toshiba/Vestel, solo con -Debloat.
 com.vestel.vestelreporter
-com.vestel.tv.speedup
-android.autoinstalls.config.vestel.medusa
 fusion.android.tv.demo
-# NO desactivar com.mediatek.wwtv.setupwizard: Live TV / HDMI piden
-# content://com.mediatek.wwtv.setupwizard.satellite.provider y si falta, peta.
+# No tocar el setupwizard, autoinstalls, speedup, Live TV, HDMI ni servicios del mando.

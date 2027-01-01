@@ -73,6 +73,16 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
     private PopupWindow inputsPopup;
 
     private AppAdapter adapter;
+    private DockDecoration dockDecoration;
+    private boolean libraryMode, lite;
+    private String searchQuery = "";
+    private TextView libraryTitle, emptyHint;
+    private MobileRemoteServer mobileRemote;
+    private int focusGeneration;
+    private android.content.BroadcastReceiver appChanges;
+    private final java.util.concurrent.ExecutorService wallpaperWorker = java.util.concurrent.Executors.newSingleThreadExecutor();
+    private SharedPreferences prefs() { return getSharedPreferences("launcher", MODE_PRIVATE); }
+
     private RecyclerView grid;
     private FrameLayout root;
     private GlassView glass;
@@ -121,6 +131,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
             updateGreeting();
             updateWifiLabel();
             showWeather();
+            Weather.refresh(MainActivity.this, MainActivity.this::showWeather);
             handler.postDelayed(this, MINUTE_MS);
         }
     };
@@ -137,11 +148,15 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
         density = getResources().getDisplayMetrics().density;
-        COLUMNS = Math.max(1, getResources().getInteger(R.integer.columns));
+        COLUMNS = Math.max(3, Math.min(6, prefs().getInt("columns", getResources().getInteger(R.integer.columns))));
+        lite = prefs().getBoolean("lite", false);
         liveTvPkg = getString(R.string.live_tv_package).trim();
         if (liveTvPkg.isEmpty()) liveTvPkg = detectLiveTvPackage();
 
         root = findViewById(R.id.root);
+        libraryTitle = findViewById(R.id.libraryTitle);
+        emptyHint = findViewById(R.id.emptyHint);
+        applyWallpaper();
         glass = findViewById(R.id.glass);
         ambient = findViewById(R.id.ambient);
         heroName = findViewById(R.id.heroName);
@@ -163,8 +178,9 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         grid.setLayoutManager(new GridLayoutManager(this, COLUMNS));
         grid.setHasFixedSize(true);
         grid.setItemAnimator(null);
-        grid.addItemDecoration(new DockDecoration(COLUMNS, density));
-        grid.setLayoutAnimation(new LayoutAnimationController(
+        dockDecoration = new DockDecoration(COLUMNS, density);
+        grid.addItemDecoration(dockDecoration);
+        if (!lite) grid.setLayoutAnimation(new LayoutAnimationController(
                 AnimationUtils.loadAnimation(this, R.anim.tile_enter), 0.06f));
         adapter = new AppAdapter(this, this, COLUMNS);
         grid.setAdapter(adapter);
@@ -173,7 +189,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         grid.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
             int h = b - t;
             int dockRow = (int) ((145 + 6 + 12) * density);   // item height plus DockDecoration offsets
-            int want = Math.max(0, h - dockRow - (int) (30 * density));
+            int want = libraryMode ? (int)(12*density) : Math.max(0, h - dockRow - (int) (30 * density));
             if (grid.getPaddingTop() != want) {
                 grid.setPadding(grid.getPaddingLeft(), want, grid.getPaddingRight(), grid.getPaddingBottom());
             }
@@ -203,7 +219,17 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         btnInputs.setOnClickListener(v -> showInputs());
         btnWifi.setOnClickListener(v -> open(new Intent(Settings.ACTION_WIFI_SETTINGS)));
         btnTools.setOnClickListener(v -> showTools());
-        btnSettings.setOnClickListener(v -> open(new Intent(Settings.ACTION_SETTINGS)));
+        btnSettings.setOnClickListener(v -> showLauncherSettings());
+        findViewById(R.id.btnLibrary).setOnClickListener(v -> { if (libraryMode) showHome(); else showLibrary(""); });
+        findViewById(R.id.btnSearch).setOnClickListener(v -> askSearch());
+        appChanges = new android.content.BroadcastReceiver() {
+            @Override public void onReceive(Context c, Intent i) { adapter.refresh(MainActivity.this::updateEmpty); }
+        };
+        android.content.IntentFilter packages = new android.content.IntentFilter(Intent.ACTION_PACKAGE_ADDED);
+        packages.addAction(Intent.ACTION_PACKAGE_REMOVED);
+        packages.addAction(Intent.ACTION_PACKAGE_CHANGED);
+        packages.addDataScheme("package");
+        registerReceiver(appChanges, packages);
         btnSettings.setOnLongClickListener(v -> {
             unhideAllApps();
             return true;
@@ -243,7 +269,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         // Read these before reload(): rebinding can move focus to the first tile and overwrite them.
         final String returnKey = lastFocusedKey;
         final int returnSlot = lastFocused;
-        adapter.reload();
+        adapter.refresh(() -> { updateEmpty(); int pos = adapter.positionOf(returnKey); focusTile(pos >= 0 ? pos : returnSlot); });
         if (firstPaint) {
             grid.scheduleLayoutAnimation();
             firstPaint = false;
@@ -254,7 +280,6 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         Weather.refresh(this, this::showWeather);
         watchNowPlaying(true);
         updateMemStats();
-        IdleReaper.tick(this);
         handler.postDelayed(minuteTick, MINUTE_MS);
         handler.postDelayed(statsTick, STATS_MS);
 
@@ -269,6 +294,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
     @Override
     protected void onPause() {
         super.onPause();
+        stopRemote();
         handler.removeCallbacks(minuteTick);
         handler.removeCallbacks(statsTick);
         watchNowPlaying(false);
@@ -277,13 +303,17 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        stopRemote();
+        if (appChanges != null) unregisterReceiver(appChanges);
+        if (adapter != null) adapter.close();
+        wallpaperWorker.shutdownNow();
         ConnectivityManager cm = getSystemService(ConnectivityManager.class);
         if (cm != null) cm.unregisterNetworkCallback(networkCallback);
     }
 
     @Override
     public void onBackPressed() {
-        // Home screen: Back goes nowhere.
+        if (libraryMode) showHome();
     }
 
     @Override
@@ -312,6 +342,129 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         return super.dispatchKeyEvent(event);
     }
 
+    private void updateEmpty() {
+        emptyHint.setVisibility(adapter.getItemCount() == 0 ? View.VISIBLE : View.GONE);
+        emptyHint.setText(libraryMode ? "No hay aplicaciones que coincidan" : "Añade favoritos desde Todas las apps (mantén OK)");
+    }
+    private void changeMode(boolean all, String query) {
+        libraryMode = all; searchQuery = query == null ? "" : query;
+        hideGlass(); hideHero(); ++focusGeneration;
+        dockDecoration.setEnabled(!all);
+        grid.invalidateItemDecorations();
+        grid.setPadding(grid.getPaddingLeft(), all ? (int)(12*density) :
+                Math.max(0, grid.getHeight() - (int)(193*density)), grid.getPaddingRight(), grid.getPaddingBottom());
+        libraryTitle.setText(all ? (searchQuery.isEmpty() ? "Todas las apps" : "Buscar: " + searchQuery) : "Favoritos");
+        libraryTitle.setVisibility(all ? View.GONE : View.VISIBLE);
+        ((TextView)findViewById(R.id.btnLibrary)).setText(all ? "Inicio" : "Apps");
+        ((TextView)findViewById(R.id.btnSearch)).setContentDescription(searchQuery.isEmpty() ? "Buscar" : "Buscar: " + searchQuery);
+        adapter.setMode(all, searchQuery); updateEmpty();
+        grid.scrollToPosition(0); grid.post(() -> focusTile(0));
+    }
+    private void showLibrary(String query) { changeMode(true, query); }
+    private void showHome() { changeMode(false, ""); }
+    private void askSearch() {
+        android.widget.EditText field = new android.widget.EditText(this);
+        field.setSingleLine(true); field.setText(searchQuery); field.setHint("Nombre de la app");
+        new android.app.AlertDialog.Builder(this).setTitle("Buscar aplicaciones").setView(field)
+            .setPositiveButton("Buscar", (d,w) -> showLibrary(field.getText().toString()))
+            .setNegativeButton("Cancelar", null).show();
+    }
+    private void showLauncherSettings() {
+        String[] options = {"Estilo Glass / modo ligero", "Columnas del dock y biblioteca",
+            "Elegir fondo", "Restaurar fondo", "Tiempo (ciudad opcional)", "Mando móvil",
+            "Mostrar apps ocultas", "Ajustes de Android", "Acceso a multimedia"};
+        new android.app.AlertDialog.Builder(this).setTitle("FastLauncher · Ajustes")
+            .setItems(options, (d,i) -> {
+                if (i == 0) new android.app.AlertDialog.Builder(this).setTitle("Estilo")
+                    .setSingleChoiceItems(new String[]{"Glass", "Ligero (sin paisaje ni animación de entrada)"}, lite ? 1 : 0,
+                        (dialog,which) -> { prefs().edit().putBoolean("lite",which == 1).apply(); dialog.dismiss(); recreate(); }).show();
+                else if (i == 1) new android.app.AlertDialog.Builder(this).setTitle("Columnas")
+                    .setSingleChoiceItems(new String[]{"3","4","5","6"}, COLUMNS-3,
+                        (dialog,which) -> { prefs().edit().putInt("columns",which+3).apply(); dialog.dismiss(); recreate(); }).show();
+                else if (i == 2) {
+                    Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("image/*").addCategory(Intent.CATEGORY_OPENABLE);
+                    try { startActivityForResult(pick, 81); } catch (ActivityNotFoundException e) { Toast.makeText(this,"No hay selector de imágenes instalado",Toast.LENGTH_LONG).show(); }
+                } else if (i == 3) { prefs().edit().remove("wallpaper").apply(); applyWallpaper(); }
+                else if (i == 4) {
+                    android.widget.EditText city = new android.widget.EditText(this);
+                    city.setSingleLine(true); city.setHint("Ciudad (vacío = desactivado)");
+                    city.setText(getSharedPreferences(Weather.PREFS, MODE_PRIVATE).getString("city",""));
+                    new android.app.AlertDialog.Builder(this).setTitle("Tiempo · Open-Meteo")
+                      .setMessage("Solo se consulta la ciudad que indiques. No se usa GPS.")
+                      .setView(city).setPositiveButton("Guardar",(x,y)-> {
+                        getSharedPreferences(Weather.PREFS,MODE_PRIVATE).edit().putString("city",city.getText().toString().trim()).remove("line").remove("at").apply();
+                        showWeather(); Weather.refresh(this,this::showWeather);
+                      }).setNegativeButton("Cancelar",null).show();
+                } else if (i == 5) showRemote();
+                else if (i == 6) unhideAllApps();
+                else if (i == 7) open(new Intent(Settings.ACTION_SETTINGS));
+                else if (i == 8) open(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
+            }).setNegativeButton("Cerrar",null).show();
+    }
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request,result,data);
+        if (request != 81 || result != RESULT_OK || data == null || data.getData() == null) return;
+        try {
+            getContentResolver().takePersistableUriPermission(data.getData(), Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            prefs().edit().putString("wallpaper",data.getData().toString()).apply(); applyWallpaper();
+        } catch (Exception e) { Toast.makeText(this,"No se pudo guardar el permiso de imagen",Toast.LENGTH_LONG).show(); }
+    }
+    private void applyWallpaper() {
+        ImageView wall = findViewById(R.id.wallpaper);
+        wall.setImageResource(lite ? R.drawable.bg_home : R.drawable.bg_glass);
+        String uri = prefs().getString("wallpaper","");
+        if (lite || uri.isEmpty()) return;
+        wallpaperWorker.execute(() -> {
+            try {
+                android.graphics.BitmapFactory.Options o = new android.graphics.BitmapFactory.Options();
+                o.inJustDecodeBounds = true;
+                try (java.io.InputStream in = getContentResolver().openInputStream(Uri.parse(uri))) { android.graphics.BitmapFactory.decodeStream(in,null,o); }
+                o.inSampleSize = 1;
+                while (o.outWidth / o.inSampleSize > 1920 || o.outHeight / o.inSampleSize > 1080) o.inSampleSize *= 2;
+                o.inJustDecodeBounds = false;
+                android.graphics.Bitmap image;
+                try (java.io.InputStream in = getContentResolver().openInputStream(Uri.parse(uri))) { image = android.graphics.BitmapFactory.decodeStream(in,null,o); }
+                handler.post(() -> { if (!isDestroyed() && uri.equals(prefs().getString("wallpaper","")) && image != null) wall.setImageBitmap(image); });
+            } catch (Exception ignored) {}
+        });
+    }
+    private void showRemote() {
+        if (mobileRemote != null && !mobileRemote.isRunning()) stopRemote();
+        if (mobileRemote == null) {
+            try {
+                mobileRemote = MobileRemoteServer.start(this, new MobileRemoteServer.Listener() {
+                    @Override public void onKey(String key) {
+                        if (mobileRemote == null || !hasWindowFocus()) return;
+                        int code;
+                        switch (key) {
+                            case "UP": code = KeyEvent.KEYCODE_DPAD_UP; break;
+                            case "DOWN": code = KeyEvent.KEYCODE_DPAD_DOWN; break;
+                            case "LEFT": code = KeyEvent.KEYCODE_DPAD_LEFT; break;
+                            case "RIGHT": code = KeyEvent.KEYCODE_DPAD_RIGHT; break;
+                            case "OK": code = KeyEvent.KEYCODE_DPAD_CENTER; break;
+                            case "BACK": onBackPressed(); return;
+                            default: return;
+                        }
+                        dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN,code));
+                        dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP,code));
+                    }
+                    @Override public void onSearch(String query) {
+                        if (mobileRemote != null && hasWindowFocus()) showLibrary(query);
+                    }
+                });
+            } catch (java.io.IOException e) {
+                Toast.makeText(this,"Conecta la TV y el móvil a la misma red local",Toast.LENGTH_LONG).show(); return;
+            }
+        }
+        new android.app.AlertDialog.Builder(this).setTitle("Mando móvil")
+            .setMessage("En el navegador del móvil, abre: \n" + mobileRemote.getUrl() +
+                "\nPIN: " + mobileRemote.getPin() + "\n\nSolo en una red de confianza y dentro de FastLauncher. Pulsa Listo con el mando de la TV.")
+            .setPositiveButton("Listo",null).setNegativeButton("Detener",(d,w)->stopRemote()).show();
+    }
+    private void stopRemote() {
+        if (mobileRemote != null) { mobileRemote.close(); mobileRemote = null; }
+    }
+
     // ---- glass highlight -------------------------------------------------------------------------
 
     @Override
@@ -336,24 +489,24 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         }
         glassTargetX = x;
         glassTargetY = y;
-        if (!glassShown) {
+        if (!glassShown || lite) {
             springX.cancel();
             springY.cancel();
             glass.setTranslationX(x);
             glass.setTranslationY(y);
-            glass.animate().alpha(1f).setDuration(180).start();
+            glass.animate().alpha(1f).setDuration(lite ? 0 : 180).start();
             glassShown = true;
         } else {
             springX.animateToFinalPosition(x);
             springY.animateToFinalPosition(y);
         }
         View item = (View) card.getParent();
-        if (position < COLUMNS) {
+        if (!libraryMode) {
             // Dock: park it at the bottom of the screen and show the top shelf for this app.
             int decoratedTop = item.getTop() - (int) (6 * density);
             int dy = decoratedTop - grid.getPaddingTop();
             if (Math.abs(dy) > 1) grid.smoothScrollBy(0, dy);
-            showHero(position, r.top - dy);
+            if (!lite) showHero(position, r.top - dy);
         } else {
             hideHero();
             // Scroll just enough so the whole glass (not only the tile) is visible.
@@ -424,6 +577,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
     @Override
     public boolean onTileVerticalKey(int position, int keyCode) {
         int count = adapter.getItemCount();
+        if (!libraryMode && keyCode == KeyEvent.KEYCODE_DPAD_DOWN) { showLibrary(""); return true; }
         int target;
         if (keyCode == KeyEvent.KEYCODE_DPAD_UP) {
             if (position < COLUMNS) return false;          // dock row: let focus move to the top bar
@@ -438,7 +592,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
     }
 
     private void focusTile(int position) {
-        if (adapter.getItemCount() == 0) return;
+        if (adapter.getItemCount() == 0) { findViewById(R.id.btnLibrary).requestFocus(); return; }
         final int pos = Math.max(0, Math.min(position, adapter.getItemCount() - 1));
         RecyclerView.ViewHolder vh = grid.findViewHolderForAdapterPosition(pos);
         if (vh != null) {
@@ -448,18 +602,13 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
             else card.requestFocus();
             return;
         }
-        // Not laid out yet: scroll there, then focus once the scroll settles.
-        grid.addOnScrollListener(new RecyclerView.OnScrollListener() {
-            @Override
-            public void onScrollStateChanged(@NonNull RecyclerView rv, int newState) {
-                if (newState != RecyclerView.SCROLL_STATE_IDLE) return;
-                rv.removeOnScrollListener(this);
-                RecyclerView.ViewHolder h = rv.findViewHolderForAdapterPosition(pos);
-                View target = h != null ? h.itemView.findViewById(R.id.card) : rv.getChildAt(0);
-                if (target != null) target.requestFocus();
-            }
+        int generation = ++focusGeneration;
+        grid.scrollToPosition(pos);
+        grid.post(() -> {
+            if (generation != focusGeneration) return;
+            RecyclerView.ViewHolder h = grid.findViewHolderForAdapterPosition(pos);
+            if (h != null) h.itemView.findViewById(R.id.card).requestFocus();
         });
-        grid.smoothScrollToPosition(pos);
     }
 
     // ---- top bar ---------------------------------------------------------------------------------
@@ -681,6 +830,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         dock.add(pkg);
         AppAdapter.saveDock(this, dock);
         adapter.reload();
+        updateEmpty();
         grid.post(() -> focusTile(Math.max(0, dock.indexOf(pkg))));
     }
 
@@ -689,6 +839,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         dock.remove(pkg);
         AppAdapter.saveDock(this, dock);
         adapter.reload();
+        updateEmpty();
         grid.post(() -> focusTile(lastFocused));
     }
 
@@ -700,6 +851,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         Collections.swap(dock, i, j);
         AppAdapter.saveDock(this, dock);
         adapter.reload();
+        updateEmpty();
         grid.post(() -> focusTile(j));
     }
 
@@ -709,6 +861,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         hidden.add(pkg);
         p.edit().putStringSet("user_hidden", hidden).apply();
         adapter.reload();
+        updateEmpty();
         Toast.makeText(this, R.string.hidden_toast, Toast.LENGTH_LONG).show();
         grid.post(() -> focusTile(Math.min(lastFocused, Math.max(0, adapter.getItemCount() - 1))));
     }
@@ -716,6 +869,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
     private void unhideAllApps() {
         getSharedPreferences("launcher", MODE_PRIVATE).edit().remove("user_hidden").apply();
         adapter.reload();
+        updateEmpty();
         Toast.makeText(this, R.string.unhidden_toast, Toast.LENGTH_SHORT).show();
     }
 
@@ -885,7 +1039,9 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         popup.setOutsideTouchable(true);
         popup.setAnimationStyle(0);
 
-        addMenuRow(rows, popup, getString(R.string.free_ram), this::freeRam);
+        addMenuRow(rows, popup, "Mando móvil", this::showRemote);
+        if (mobileRemote != null && mobileRemote.isRunning()) addMenuRow(rows, popup, "Detener mando", this::stopRemote);
+        addMenuRow(rows, popup, "Buscar aplicaciones", this::askSearch);
         if (playingCtrl != null) {
             addMenuRow(rows, popup, getString(R.string.pause_media), () -> {
                 try {
@@ -913,22 +1069,6 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         panel.animate().alpha(1f).scaleY(1f).translationY(0f).setDuration(220)
                 .setInterpolator(new android.view.animation.DecelerateInterpolator(1.6f)).start();
         if (rows.getChildCount() > 0) rows.getChildAt(0).requestFocus();
-    }
-
-    private void freeRam() {
-        final long before = ramAvail();
-        IdleReaper.freeNow(this);
-        handler.postDelayed(() -> {
-            updateMemStats();
-            long after = ramAvail();
-            long gained = after - before;
-            if (gained > 8_000_000L) {
-                Toast.makeText(this, getString(R.string.ram_freed, humanSize(gained), humanSize(after)),
-                        Toast.LENGTH_LONG).show();
-            } else {
-                Toast.makeText(this, R.string.ram_already_free, Toast.LENGTH_LONG).show();
-            }
-        }, 700);
     }
 
     private long ramAvail() {

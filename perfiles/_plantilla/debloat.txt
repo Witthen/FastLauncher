@@ -1,7 +1,4 @@
-# Extras de TU marca (el instalador ya aplica perfiles/_base).
-# Una linea = un paquete. Nunca pongas Play Store, GMS, Chromecast,
-# teclado, Bluetooth, mando ni el sintonizador HDMI/Live TV.
-#
-# Lista paquetes:
-#   $env:TV_HOST = "192.168.1.50"
-#   tools\venv\Scripts\python.exe -I tools\tv.py "pm list packages"
+# Lista opcional, solo con -Debloat.
+# Selecciona candidatos revisados de tools/safe_install.py: OPTIONAL_PACKAGES.
+# Nunca agregues launchers, servicios del sistema, accesibilidad, teclado, mando o HDMI.
+# Una entrada por linea; paquetes no evaluados se rechazan.

@@ -74,6 +74,29 @@ public class AppAdapter extends RecyclerView.Adapter<AppAdapter.Holder> {
     /** Never shown as tiles (res/values/config.xml, hidden_apps). */
     private final Set<String> hidden;
     private final List<Entry> items = new ArrayList<>();
+    private List<Entry> cached = new ArrayList<>();
+    private boolean library = false;
+    private String filter = "";
+    private final java.util.concurrent.ExecutorService scanner = java.util.concurrent.Executors.newSingleThreadExecutor();
+    private boolean closed;
+    void close() { closed = true; scanner.shutdownNow(); }
+    void refresh(Runnable done) {
+        scanner.execute(() -> {
+            List<Entry> result = scan();
+            new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+                if (closed) return;
+                cached = result;
+                items.clear();
+                if (!reload()) notifyDataSetChanged();
+                if (done != null) done.run();
+            });
+        });
+    }
+    void setMode(boolean all, String query) {
+        library = all;
+        filter = query == null ? "" : query.trim().toLowerCase(java.util.Locale.ROOT);
+        reload();
+    }
 
     AppAdapter(Context ctx, TileListener listener, int dockSize) {
         this.ctx = ctx;
@@ -95,10 +118,10 @@ public class AppAdapter extends RecyclerView.Adapter<AppAdapter.Holder> {
     static ArrayList<String> loadDock(Context ctx, int max) {
         String raw = ctx.getSharedPreferences("launcher", Context.MODE_PRIVATE).getString("dock", "");
         ArrayList<String> out = new ArrayList<>();
-        if (raw == null || raw.isEmpty()) {
+        if (!ctx.getSharedPreferences("launcher", Context.MODE_PRIVATE).contains("dock")) {
             Collections.addAll(out, ctx.getResources().getStringArray(R.array.dock_apps));
         } else {
-            for (String p : raw.split(",")) {
+            for (String p : (raw == null ? "" : raw).split(",")) {
                 if (!p.isEmpty()) out.add(p);
             }
         }
@@ -119,21 +142,13 @@ public class AppAdapter extends RecyclerView.Adapter<AppAdapter.Holder> {
         hidden.addAll(Arrays.asList(ctx.getResources().getStringArray(R.array.hidden_apps)));
         hidden.addAll(ctx.getSharedPreferences("launcher", Context.MODE_PRIVATE)
                 .getStringSet("user_hidden", Collections.emptySet()));
-        PackageManager pm = ctx.getPackageManager();
-        Intent probe = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LEANBACK_LAUNCHER);
-        List<ResolveInfo> found = pm.queryIntentActivities(probe, 0);
         List<Entry> fresh = new ArrayList<>();
-        Set<String> seen = new HashSet<>();
-        for (ResolveInfo ri : found) {
-            if (ri.activityInfo == null) continue;
-            String pkg = ri.activityInfo.packageName;
-            if (pkg.equals(ctx.getPackageName()) || hidden.contains(pkg)) continue;
-            if (!seen.add(pkg)) continue;
-            Drawable banner = ri.activityInfo.loadBanner(pm);
-            if (banner == null) banner = ri.activityInfo.applicationInfo.loadBanner(pm);
-            Drawable icon = ri.loadIcon(pm);
-            String label = String.valueOf(ri.loadLabel(pm));
-            fresh.add(new Entry(label, new ComponentName(pkg, ri.activityInfo.name), banner, icon));
+        for (Entry e : cached) {
+            if (hidden.contains(e.pkg)) continue;
+            if (!library && !favourites.contains(e.pkg)) continue;
+            if (!filter.isEmpty() && !e.label.toLowerCase(java.util.Locale.ROOT).contains(filter)
+                    && !e.pkg.contains(filter)) continue;
+            fresh.add(e);
         }
         Collections.sort(fresh, (a, b) -> {
             int fa = favourites.indexOf(a.pkg), fb = favourites.indexOf(b.pkg);
@@ -149,6 +164,26 @@ public class AppAdapter extends RecyclerView.Adapter<AppAdapter.Holder> {
         items.addAll(fresh);
         notifyDataSetChanged();
         return true;
+    }
+
+    private List<Entry> scan() {
+        PackageManager pm = ctx.getPackageManager();
+        Intent probe = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LEANBACK_LAUNCHER);
+        List<ResolveInfo> found = pm.queryIntentActivities(probe, 0);
+        List<Entry> fresh = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        for (ResolveInfo ri : found) {
+            if (ri.activityInfo == null) continue;
+            String pkg = ri.activityInfo.packageName;
+            if (pkg.equals(ctx.getPackageName())) continue;
+            if (!seen.add(pkg)) continue;
+            Drawable banner = ri.activityInfo.loadBanner(pm);
+            if (banner == null) banner = ri.activityInfo.applicationInfo.loadBanner(pm);
+            Drawable icon = ri.loadIcon(pm);
+            String label = String.valueOf(ri.loadLabel(pm));
+            fresh.add(new Entry(label, new ComponentName(pkg, ri.activityInfo.name), banner, icon));
+        }
+        return fresh;
     }
 
     private static boolean sameList(List<Entry> a, List<Entry> b) {
@@ -170,7 +205,15 @@ public class AppAdapter extends RecyclerView.Adapter<AppAdapter.Holder> {
     public void onBindViewHolder(@NonNull Holder h, int position) {
         Entry e = items.get(position);
         h.name.setText(e.label);
-        h.name.setVisibility(position < dockSize ? View.INVISIBLE : View.VISIBLE);   // the dock has no labels
+        h.card.setContentDescription(e.label);
+        float density = ctx.getResources().getDisplayMetrics().density;
+        int available = ctx.getResources().getDisplayMetrics().widthPixels - (int)(128 * density);
+        int width = Math.min((int)(180 * density), Math.max((int)(66*density), available / dockSize - (int)(20*density)));
+        ViewGroup.LayoutParams cardLp = h.card.getLayoutParams();
+        cardLp.width = width; cardLp.height = width * 9 / 16; h.card.setLayoutParams(cardLp);
+        android.widget.FrameLayout.LayoutParams nameLp = (android.widget.FrameLayout.LayoutParams) h.name.getLayoutParams();
+        nameLp.width = width; nameLp.topMargin = cardLp.height + (int)(7*density); h.name.setLayoutParams(nameLp);
+        h.name.setVisibility(!library ? View.INVISIBLE : View.VISIBLE);   // the dock has no labels
         boolean focused = h.card.isFocused();   // a rebind after reload() can hit the focused tile
         h.name.setAlpha(focused ? 1f : 0f);
         h.card.setScaleX(focused ? FOCUS_SCALE : 1f);
@@ -301,6 +344,7 @@ public class AppAdapter extends RecyclerView.Adapter<AppAdapter.Holder> {
             label = v.findViewById(R.id.label);
             name = v.findViewById(R.id.name);
 
+            final boolean lite = v.getContext().getSharedPreferences("launcher", Context.MODE_PRIVATE).getBoolean("lite", false);
             final float density = v.getResources().getDisplayMetrics().density;
             final float radius = density * 16f;
             card.setOutlineProvider(new ViewOutlineProvider() {
@@ -321,12 +365,12 @@ public class AppAdapter extends RecyclerView.Adapter<AppAdapter.Holder> {
             card.setOnFocusChangeListener((view, focused) -> {
                 float s = focused ? FOCUS_SCALE : 1.0f;
                 view.animate().scaleX(s).scaleY(s)
-                        .setDuration(focused ? 260 : 180)
+                        .setDuration(lite ? 0 : (focused ? 260 : 180))
                         .setInterpolator(new OvershootInterpolator(focused ? 1.6f : 0f))
                         .start();
                 name.animate().alpha(focused ? 1f : 0f)
                         .translationY(focused ? density * 4f : -density * 6f)
-                        .setDuration(220).start();
+                        .setDuration(lite ? 0 : 220).start();
                 int pos = getBindingAdapterPosition();
                 if (focused && listener != null && pos != RecyclerView.NO_POSITION) {
                     listener.onTileFocused(pos, view);

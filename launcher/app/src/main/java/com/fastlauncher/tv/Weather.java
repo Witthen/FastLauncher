@@ -2,8 +2,6 @@ package com.fastlauncher.tv;
 
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.location.Location;
-import android.location.LocationManager;
 import android.os.Handler;
 import android.os.Looper;
 
@@ -25,15 +23,20 @@ final class Weather {
     private static final AtomicBoolean fetching = new AtomicBoolean(false);
 
     static String line(Context ctx) {
-        String s = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("line", "");
+        SharedPreferences prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        String city = prefs.getString("city", "");
+        if (city.isEmpty() || !city.equals(prefs.getString("cachedCity",""))) return "";
+        String s = prefs.getString("line", "");
         return s == null ? "" : s;
     }
 
     static void refresh(Context ctx, Runnable onDone) {
         Context app = ctx.getApplicationContext();
         SharedPreferences p = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        String city = p.getString("city", "").trim();
+        if (city.isEmpty()) return;
         long age = System.currentTimeMillis() - p.getLong("at", 0L);
-        if (age < STALE_MS && !line(app).isEmpty()) {
+        if (age >= 0 && age < STALE_MS && city.equals(p.getString("cachedCity",""))) {
             if (onDone != null) onDone.run();
             return;
         }
@@ -43,9 +46,9 @@ final class Weather {
         }
         new Thread(() -> {
             try {
-                String next = fetch(app);
-                if (next != null && !next.isEmpty()) {
-                    p.edit().putString("line", next).putLong("at", System.currentTimeMillis()).apply();
+                String next = fetch(app, city);
+                if (city.equals(p.getString("city",""))) {
+                    p.edit().putString("line", next == null ? "" : next).putString("cachedCity",city).putLong("at", System.currentTimeMillis()).apply();
                 }
             } finally {
                 fetching.set(false);
@@ -54,33 +57,16 @@ final class Weather {
         }, "weather").start();
     }
 
-    private static String fetch(Context ctx) {
-        double lat = Double.NaN, lon = Double.NaN;
-        String city = "";
+    private static String fetch(Context ctx, String city) {
+        double lat, lon;
         try {
-            LocationManager lm = ctx.getSystemService(LocationManager.class);
-            if (lm != null) {
-                Location loc = firstLocation(lm);
-                if (loc != null) {
-                    lat = loc.getLatitude();
-                    lon = loc.getLongitude();
-                }
-            }
-        } catch (SecurityException ignored) {
-        }
-        if (Double.isNaN(lat)) {
-            String geo = http("https://ipwho.is/?fields=latitude,longitude,city,success");
+            String geo = http("https://geocoding-api.open-meteo.com/v1/search?count=1&language=es&format=json&name="
+                    + java.net.URLEncoder.encode(city,"UTF-8"));
             if (geo == null) return null;
-            try {
-                JSONObject j = new JSONObject(geo);
-                if (!j.optBoolean("success", true)) return null;
-                lat = j.getDouble("latitude");
-                lon = j.getDouble("longitude");
-                city = j.optString("city", "");
-            } catch (Exception e) {
-                return null;
-            }
-        }
+            JSONObject result = new JSONObject(geo).getJSONArray("results").getJSONObject(0);
+            lat = result.getDouble("latitude"); lon = result.getDouble("longitude");
+            city = result.optString("name",city);
+        } catch (Exception e) { return null; }
         String url = "https://api.open-meteo.com/v1/forecast?latitude=" + lat
                 + "&longitude=" + lon + "&current=temperature_2m,weather_code&timezone=auto";
         String body = http(url);
@@ -94,19 +80,6 @@ final class Weather {
         } catch (Exception e) {
             return null;
         }
-    }
-
-    private static Location firstLocation(LocationManager lm) {
-        String[] providers = {LocationManager.NETWORK_PROVIDER, LocationManager.GPS_PROVIDER,
-                LocationManager.PASSIVE_PROVIDER};
-        for (String p : providers) {
-            try {
-                Location loc = lm.getLastKnownLocation(p);
-                if (loc != null) return loc;
-            } catch (Exception ignored) {
-            }
-        }
-        return null;
     }
 
     private static String http(String spec) {
