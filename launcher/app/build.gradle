@@ -12,9 +12,16 @@ android {
         targetSdk 29
         versionCode 200
         versionName '2.0.0-beta.1'
+        manifestPlaceholders = [homeCategory: 'android.intent.category.HOME', launcherLabel: '@string/app_name']
     }
 
     buildTypes {
+        preview {
+            initWith debug
+            applicationIdSuffix '.beta'
+            versionNameSuffix '-preview'
+            manifestPlaceholders = [homeCategory: 'com.fastlauncher.tv.beta.PREVIEW', launcherLabel: 'FastLauncher Beta']
+        }
         release {
             minifyEnabled false
         }
