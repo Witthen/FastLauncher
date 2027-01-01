@@ -76,6 +76,14 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
     private String searchQuery = "";
     private TextView libraryTitle, emptyHint;
     private MobileRemoteServer mobileRemote;
+    private android.app.AlertDialog remotePairing;
+    private final Runnable remoteExpiryTick = new Runnable() {
+        @Override public void run() {
+            if (mobileRemote == null) return;
+            if (!mobileRemote.isRunning() || mobileRemote.isExpired()) stopRemote();
+            else handler.postDelayed(this, 30_000L);
+        }
+    };
     private int focusGeneration;
     private android.content.BroadcastReceiver appChanges;
     private final java.util.concurrent.ExecutorService wallpaperWorker = java.util.concurrent.Executors.newSingleThreadExecutor();
@@ -454,8 +462,11 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         if (mobileRemote == null) {
             try {
                 mobileRemote = MobileRemoteServer.start(this, new MobileRemoteServer.Listener() {
+                    @Override public void onPaired() {
+                        if (remotePairing != null) remotePairing.dismiss();
+                    }
+                    @Override public boolean canControl() { return mobileRemote != null && hasWindowFocus(); }
                     @Override public void onKey(String key) {
-                        if (mobileRemote == null || !hasWindowFocus()) return;
                         int code;
                         switch (key) {
                             case "UP": code = KeyEvent.KEYCODE_DPAD_UP; break;
@@ -464,10 +475,12 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
                             case "RIGHT": code = KeyEvent.KEYCODE_DPAD_RIGHT; break;
                             case "OK": code = KeyEvent.KEYCODE_DPAD_CENTER; break;
                             case "BACK": onBackPressed(); return;
+                            case "HOME": showHome(); return;
                             default: return;
                         }
-                        dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN,code));
-                        dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP,code));
+                        long now = android.os.SystemClock.uptimeMillis();
+                        dispatchKeyEvent(new KeyEvent(now,now,KeyEvent.ACTION_DOWN,code,0,0,-1,0,0,android.view.InputDevice.SOURCE_DPAD));
+                        dispatchKeyEvent(new KeyEvent(now,android.os.SystemClock.uptimeMillis(),KeyEvent.ACTION_UP,code,0,0,-1,0,0,android.view.InputDevice.SOURCE_DPAD));
                     }
                     @Override public void onSearch(String query) {
                         if (mobileRemote != null && hasWindowFocus()) showLibrary(query);
@@ -477,6 +490,9 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
                 Toast.makeText(this,"Conecta la TV y el móvil a la misma red local",Toast.LENGTH_LONG).show(); return;
             }
         }
+        handler.removeCallbacks(remoteExpiryTick);
+        handler.postDelayed(remoteExpiryTick, 30_000L);
+        getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         LinearLayout pairing = new LinearLayout(this);
         pairing.setOrientation(LinearLayout.VERTICAL);
         pairing.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -484,7 +500,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         pairing.setPadding(pad,pad,pad,pad);
         TextView instructions = new TextView(this);
         instructions.setText("Escanea el QR con la cámara o abre en el navegador:\n" + mobileRemote.getUrl() +
-                "\nPIN: " + mobileRemote.getPin() + "\nUsa solo una red privada de confianza. Pulsa Listo con el mando físico.");
+                "\nPIN: " + mobileRemote.getPin() + "\nUsa solo una red privada de confianza. El diálogo se cerrará automáticamente al conectar.");
         instructions.setTextSize(16);
         instructions.setGravity(Gravity.CENTER);
         pairing.addView(instructions);
@@ -500,11 +516,15 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
             int size = (int)(156*density);
             pairing.addView(qr,new LinearLayout.LayoutParams(size,size));
         } catch (Exception ignored) { /* URL visible as fallback */ }
-        new android.app.AlertDialog.Builder(this).setTitle("Mando móvil").setView(pairing)
-            .setPositiveButton("Listo",null).setNegativeButton("Detener",(d,w)->stopRemote()).show();
+        remotePairing = new android.app.AlertDialog.Builder(this).setTitle("Mando móvil").setView(pairing)
+            .setPositiveButton("Listo",null).setNeutralButton("Renovar código",(d,w)->{stopRemote();showRemote();})
+            .setNegativeButton("Detener",(d,w)->stopRemote()).show();
     }
     private void stopRemote() {
+        handler.removeCallbacks(remoteExpiryTick);
         if (mobileRemote != null) { mobileRemote.close(); mobileRemote = null; }
+        if (remotePairing != null) { remotePairing.dismiss(); remotePairing = null; }
+        getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     }
 
     // ---- glass highlight -------------------------------------------------------------------------

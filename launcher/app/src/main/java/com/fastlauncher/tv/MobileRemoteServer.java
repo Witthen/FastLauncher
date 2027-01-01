@@ -9,6 +9,7 @@ import android.net.NetworkCapabilities;
 import android.os.Handler;
 import android.os.Looper;
 
+import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -48,10 +49,12 @@ final class MobileRemoteServer implements AutoCloseable {
     interface Listener {
         void onKey(String key);
         void onSearch(String query);
+        default void onPaired() {}
+        default boolean canControl() { return true; }
     }
 
     private static final long PIN_DURATION = TimeUnit.MINUTES.toNanos(5);
-    private static final long IDLE_DURATION = TimeUnit.MINUTES.toNanos(15);
+    private static final long IDLE_DURATION = TimeUnit.HOURS.toNanos(8);
     private static final long MINUTE = TimeUnit.MINUTES.toNanos(1);
     private static final long SECOND = TimeUnit.SECONDS.toNanos(1);
     private static final long REQUEST_DEADLINE = TimeUnit.SECONDS.toNanos(4);
@@ -81,9 +84,9 @@ final class MobileRemoteServer implements AutoCloseable {
             });
     private final Object stateLock = new Object();
     // Pairing and command state is serialized by stateLock.
-    private String token;
+    private volatile String token;
     private InetAddress pairedAddress;
-    private long lastUse;
+    private volatile long lastUse;
 
     static MobileRemoteServer start(Context context, Listener listener) throws IOException {
         ConnectivityManager manager = (ConnectivityManager)
@@ -140,6 +143,10 @@ final class MobileRemoteServer implements AutoCloseable {
     String getUrl() { return origin; }
     String getPin() { return pin; }
     boolean isRunning() { return !closed; }
+    boolean isExpired() {
+        long now = System.nanoTime();
+        return token == null ? now - pinCreated >= PIN_DURATION : now - lastUse >= IDLE_DURATION;
+    }
 
     @Override public void close() {
         closed = true;
@@ -192,7 +199,8 @@ final class MobileRemoteServer implements AutoCloseable {
 
     private void handle(Socket socket) throws IOException, BadRequest {
         long deadline = System.nanoTime() + REQUEST_DEADLINE;
-        InputStream input = socket.getInputStream();
+        socket.setTcpNoDelay(true);
+        InputStream input = new BufferedInputStream(socket.getInputStream());
         String[] parts = line(socket, input, deadline).split(" ", -1);
         if (parts.length != 3 || (!parts[2].equals("HTTP/1.1") && !parts[2].equals("HTTP/1.0"))) {
             throw new BadRequest(400, "Invalid request");
@@ -264,9 +272,10 @@ final class MobileRemoteServer implements AutoCloseable {
                     throw new BadRequest(429, "Demasiados intentos. Espera un minuto.");
                 }
                 if (!constantEquals(pin, value)) throw new BadRequest(401, "PIN incorrecto");
-                token = newToken();
                 pairedAddress = socket.getInetAddress();
                 lastUse = now;
+                token = newToken();
+                dispatch.execute(() -> { if (!closed) listener.onPaired(); });
                 respond(socket, 200, nativeForm ? "text/html" : "text/plain", nativeForm ? page(token, false) : token);
                 return;
             }
@@ -278,20 +287,39 @@ final class MobileRemoteServer implements AutoCloseable {
             if (!allow(commands, now, SECOND, 15)) throw new BadRequest(429, "Demasiadas pulsaciones");
             if (route.equals("/key")) {
                 if (!(value.equals("UP") || value.equals("DOWN") || value.equals("LEFT")
-                        || value.equals("RIGHT") || value.equals("OK") || value.equals("BACK"))) {
+                        || value.equals("RIGHT") || value.equals("OK") || value.equals("BACK") || value.equals("HOME"))) {
                     throw new BadRequest(400, "Invalid key");
                 }
-                dispatch.execute(() -> { if (!closed) listener.onKey(value); });
+                executeControl(() -> listener.onKey(value));
             } else {
                 if (value.codePointCount(0, value.length()) > 120
                         || value.codePoints().anyMatch(c -> Character.isISOControl(c)
                         || Character.getType(c) == Character.FORMAT || c == 0x2028 || c == 0x2029)) {
                     throw new BadRequest(400, "Invalid search");
                 }
-                dispatch.execute(() -> { if (!closed) listener.onSearch(value); });
+                executeControl(() -> listener.onSearch(value));
             }
             lastUse = now;
             respond(socket, 200, nativeForm ? "text/html" : "text/plain", nativeForm ? page(token, true) : "OK");
+        }
+    }
+
+    private void executeControl(Runnable command) throws BadRequest {
+        java.util.concurrent.FutureTask<Boolean> task = new java.util.concurrent.FutureTask<>(() -> {
+            if (closed || !listener.canControl()) return false;
+            command.run();
+            return true;
+        });
+        dispatch.execute(task);
+        try {
+            if (!task.get(2, TimeUnit.SECONDS)) throw new BadRequest(409, "El launcher no tiene el foco. Usa Google TV para controlar otras ventanas.");
+        } catch (java.util.concurrent.TimeoutException | java.util.concurrent.ExecutionException e) {
+            task.cancel(false);
+            throw new BadRequest(503, "La TV no ha confirmado la pulsación.");
+        } catch (InterruptedException e) {
+            task.cancel(false);
+            Thread.currentThread().interrupt();
+            throw new BadRequest(503, "Mando detenido.");
         }
     }
 
@@ -413,6 +441,8 @@ final class MobileRemoteServer implements AutoCloseable {
             case 401: reason = "Unauthorized"; break;
             case 403: reason = "Forbidden"; break;
             case 404: reason = "Not Found"; break;
+            case 409: reason = "Conflict"; break;
+            case 503: reason = "Service Unavailable"; break;
             case 405: reason = "Method Not Allowed"; break;
             case 413: reason = "Payload Too Large"; break;
             case 415: reason = "Unsupported Media Type"; break;
@@ -488,27 +518,35 @@ final class MobileRemoteServer implements AutoCloseable {
         <button class="centre" name="value" value="OK">OK</button>
         <button name="value" value="RIGHT" aria-label="Derecha">→</button><span></span>
         <button name="value" value="DOWN" aria-label="Abajo">↓</button><span></span>
+        <button class="back" name="value" value="HOME">Inicio</button>
         <button class="back" name="value" value="BACK">Atrás</button></form>
         <p>Buscar aplicaciones</p><form method="post" action="/form/search" accept-charset="UTF-8" data-route="/search">
         <input type="hidden" name="token" value="TOKEN_PLACEHOLDER">
         <input name="value" type="search" maxlength="120" placeholder="Ej. YouTube"
         aria-label="Buscar aplicaciones" autocomplete="off"><button class="primary">Buscar en TV</button></form>
         <label class="mode"><input type="checkbox" id="native" NATIVE_MODE_PLACEHOLDER> Modo compatible (sin peticiones rápidas)</label>
-        <small>Controla FastLauncher mientras esté abierto. No escribe dentro de otras apps.</small></section>
+        <small>Controla FastLauncher mientras esté abierto. Para introducir texto y navegar dentro de otras apps, utiliza el mando nativo de Google TV o Google Home.</small></section>
         <div id="status" role="status" aria-live="polite">Conectado</div>
         <script>
         (function(){
-          var nativeMode=document.getElementById('native'), status=document.getElementById('status'), busy=false;
+          var nativeMode=document.getElementById('native'), status=document.getElementById('status'), busy=false, queue=[];
           function send(event,form,value){
             if(nativeMode.checked || !window.XMLHttpRequest)return;
-            event.preventDefault();if(busy)return;busy=true;
+            event.preventDefault();
+            if(queue.length>=8){status.textContent='Espera un instante...';return;}
+            queue.push({form:form,value:value});pump();
+          }
+          function pump(){
+            if(busy||!queue.length)return;
+            if(nativeMode.checked){queue=[];return;}
+            var next=queue.shift(),form=next.form,value=next.value;busy=true;
             var req=new XMLHttpRequest();
-            function failed(){busy=false;nativeMode.checked=true;status.textContent='Conexión rápida no disponible. Pulsa de nuevo para usar el modo compatible.';}
+            function failed(){busy=false;queue=[];nativeMode.checked=true;status.textContent='Conexión rápida no disponible. Pulsa de nuevo para usar el modo compatible.';}
             try{
               req.open('POST',form.getAttribute('data-route'),true);req.timeout=5000;
               req.setRequestHeader('Content-Type','text/plain;charset=UTF-8');
               req.setRequestHeader('Authorization','Bearer '+form.elements.token.value);
-              req.onload=function(){busy=false;status.textContent=req.status===200?'Conectado':req.responseText;};
+              req.onload=function(){busy=false;status.textContent=req.status===200?'Conectado':req.responseText;if(req.status!==200)queue=[];pump();};
               req.onerror=failed;req.ontimeout=failed;req.onabort=failed;req.send(value);
             }catch(e){failed();}
           }

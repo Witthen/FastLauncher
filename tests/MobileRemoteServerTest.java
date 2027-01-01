@@ -75,7 +75,9 @@ public class MobileRemoteServerTest {
             check(request(url, "POST", "/search", "line\nbreak", paired.body, host, url.toString()).status == 400, "control character blocked");
             check(request(url, "POST", "/search", "x".repeat(121), paired.body, host, url.toString()).status == 400, "search limit");
             check(request(url, "POST", "/search", "x".repeat(1025), paired.body, host, url.toString()).status == 413, "body limit");
-            check(delivered.equals(List.of("key:UP", "search:canción")), "only approved callbacks");
+            for (String key : List.of("RIGHT", "LEFT", "DOWN", "OK", "BACK", "HOME"))
+                check(request(url, "POST", "/key", key, paired.body, host, url.toString()).status == 200, "button " + key);
+            check(delivered.equals(List.of("key:UP", "search:canción", "key:RIGHT", "key:LEFT", "key:DOWN", "key:OK", "key:BACK", "key:HOME")), "all approved callbacks in order");
             boolean throttled = false;
             for (int i = 0; i < 30; i++) {
                 if (request(url, "POST", "/key", "OK", paired.body, host, url.toString()).status == 429) {
@@ -109,9 +111,13 @@ public class MobileRemoteServerTest {
         // Native navigation must work without JavaScript, and idle speculative
         // connections from WebKit must not monopolize the HTTP listener.
         List<String> formDelivered = new ArrayList<>();
+        java.util.concurrent.atomic.AtomicBoolean focus = new java.util.concurrent.atomic.AtomicBoolean(true);
+        java.util.concurrent.atomic.AtomicBoolean pairedCallback = new java.util.concurrent.atomic.AtomicBoolean(false);
         try (MobileRemoteServer nativeServer = new MobileRemoteServer(address, 24, Runnable::run,
                 new MobileRemoteServer.Listener() {
                     public void onKey(String key) { formDelivered.add("key:" + key); }
+                    public boolean canControl() { return focus.get(); }
+                    public void onPaired() { pairedCallback.set(true); }
                     public void onSearch(String query) { formDelivered.add("search:" + query); }
                 })) {
             URI n = URI.create(nativeServer.getUrl());
@@ -131,6 +137,10 @@ public class MobileRemoteServerTest {
             var matcher = java.util.regex.Pattern.compile("name=\"token\" value=\"([a-f0-9]{64})\"").matcher(nativePair.body);
             check(nativePair.status == 200 && matcher.find(), "native pair returns HTML and token");
             String nativeToken = matcher.group(1);
+            check(pairedCallback.get(), "pairing callback");
+            focus.set(false);
+            check(request(n, "POST", "/key", "RIGHT", nativeToken, nh, n.toString()).status == 409, "unfocused input rejected");
+            focus.set(true);
             check(form(n, "/form/key", "token=bad&value=UP", n.toString()).status == 401, "native bad token");
             Reply nativeKey = form(n, "/form/key", "token=" + nativeToken + "&value=LEFT", n.toString());
             check(nativeKey.status == 200 && nativeKey.body.contains("id=\"native\" checked"), "native key and sticky compatibility");

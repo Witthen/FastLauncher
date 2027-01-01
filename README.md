@@ -44,3 +44,7 @@ El workflow de Actions genera un APK debug de prueba; no es una release estable 
 `powershell -ExecutionPolicy Bypass -File tests/test-mobile-remote.ps1`: pruebas de protocolo HTTP local con sockets reales y stubs de Android. No simulan el hardware de TV.
 `python -B tools/test_safe_install.py`: pruebas simuladas del instalador y restauración.
 Consulta el workflow Android para el resultado de compilación y lint.
+
+### Mando completo desde el móvil
+El mando web local controla la pantalla de FastLauncher; al abrir otra aplicación se detiene por seguridad. Para controlar todo Android TV (incluidos teclado y aplicaciones), usa el mando nativo de Google TV o Google Home en Android o iOS, en la misma red Wi-Fi. No necesita ADB ni permisos de accesibilidad. [Guía oficial](https://support.google.com/googletv/answer/11136134?co=GENIE.Platform%3DiOS&hl=es). Referencia técnica: [androidtvremote2](https://github.com/tronikos/androidtvremote2).
+El mando web mantiene la pantalla despierta durante una sesión activa del launcher, revocable desde Atajos; el código expira a los 5 minutos y la sesión tras 8 horas de inactividad.
