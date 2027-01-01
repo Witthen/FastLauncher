@@ -27,9 +27,7 @@ import android.net.wifi.WifiInfo;
 import android.net.wifi.WifiManager;
 import android.os.Bundle;
 import android.os.Handler;
-import android.os.IBinder;
 import android.os.Looper;
-import android.os.PowerManager;
 import android.os.StatFs;
 import android.provider.Settings;
 import android.view.Gravity;
@@ -1102,7 +1100,6 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         addMenuRow(rows, popup, getString(R.string.apps),
                 () -> open(new Intent(Settings.ACTION_MANAGE_APPLICATIONS_SETTINGS)));
         addMenuRow(rows, popup, getString(R.string.screensaver), this::startDream);
-        addMenuRow(rows, popup, getString(R.string.reboot_tv), this::tryReboot);
 
         panel.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED);
         popup.setWidth(Math.max(width, panel.getMeasuredWidth()));
@@ -1124,34 +1121,9 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
     }
 
     private void startDream() {
-        try {
-            Class<?> sm = Class.forName("android.os.ServiceManager");
-            IBinder binder = (IBinder) sm.getMethod("getService", String.class).invoke(null, "dreams");
-            Class<?> stub = Class.forName("android.service.dreams.IDreamManager$Stub");
-            Object mgr = stub.getMethod("asInterface", IBinder.class).invoke(null, binder);
-            mgr.getClass().getMethod("dream").invoke(mgr);
-            return;
-        } catch (Exception ignored) {
-        }
-        try {
-            open(new Intent(Intent.ACTION_MAIN)
-                    .setClassName("com.android.systemui", "com.android.systemui.Somnambulator"));
-        } catch (Exception e) {
-            Toast.makeText(this, R.string.not_available, Toast.LENGTH_SHORT).show();
-        }
+        open(new Intent(Settings.ACTION_DREAM_SETTINGS));
     }
 
-    private void tryReboot() {
-        try {
-            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
-            if (pm != null) pm.reboot(null);
-            return;
-        } catch (Exception ignored) {
-        }
-        Toast.makeText(this, R.string.reboot_denied, Toast.LENGTH_LONG).show();
-    }
-
-    /** Dropdown menu under the Inputs pill: HDMI ports (with connection state), AV and Live TV. */
     private void showInputs() {
         if (inputsPopup != null && inputsPopup.isShowing()) {
             inputsPopup.dismiss();
