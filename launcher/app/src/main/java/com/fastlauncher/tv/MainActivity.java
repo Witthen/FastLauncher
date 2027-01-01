@@ -304,7 +304,9 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
     @Override
     protected void onPause() {
         super.onPause();
-        stopRemote();
+        // Preserve the explicitly paired LAN session while another app is open.
+        // canControl rejects commands until FastLauncher is foreground again.
+        if (mobileRemote != null && !mobileRemote.isPaired()) stopRemote();
         handler.removeCallbacks(minuteTick);
         handler.removeCallbacks(statsTick);
         watchNowPlaying(false);
@@ -457,6 +459,24 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
             } catch (Exception ignored) {}
         });
     }
+    private void showNativeRemote() {
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setGravity(Gravity.CENTER_HORIZONTAL);
+        int pad = (int)(16*density); panel.setPadding(pad,pad,pad,pad);
+        TextView text = new TextView(this);
+        text.setText("Abre Google TV o Google Home en tu iPhone o Android. Conecta el móvil a la misma Wi-Fi, elige esta TV e introduce el código que aparecerá en pantalla. El mando nativo controla también las aplicaciones y el teclado.\nEscanea el QR para ver la guía oficial.");
+        text.setTextSize(16); text.setGravity(Gravity.CENTER); panel.addView(text);
+        try {
+            int side=256;
+            com.google.zxing.common.BitMatrix m=new com.google.zxing.qrcode.QRCodeWriter().encode("https://support.google.com/googletv/answer/11136134?hl=es",com.google.zxing.BarcodeFormat.QR_CODE,side,side);
+            int[] pixels=new int[side*side];
+            for(int y=0;y<side;y++)for(int x=0;x<side;x++)pixels[y*side+x]=m.get(x,y)?Color.BLACK:Color.WHITE;
+            ImageView qr=new ImageView(this);qr.setImageBitmap(android.graphics.Bitmap.createBitmap(pixels,side,side,android.graphics.Bitmap.Config.ARGB_8888));
+            qr.setContentDescription("Guía oficial del mando Google TV");int size=(int)(156*density);panel.addView(qr,new LinearLayout.LayoutParams(size,size));
+        } catch(Exception ignored) {}
+        new android.app.AlertDialog.Builder(this).setTitle("Mando móvil completo").setView(panel).setPositiveButton("Listo",null).show();
+    }
     private void showRemote() {
         if (mobileRemote != null && !mobileRemote.isRunning()) stopRemote();
         if (mobileRemote == null) {
@@ -499,7 +519,9 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         int pad = (int)(16*density);
         pairing.setPadding(pad,pad,pad,pad);
         TextView instructions = new TextView(this);
-        instructions.setText("Escanea el QR con la cámara o abre en el navegador:\n" + mobileRemote.getUrl() +
+        instructions.setText(mobileRemote.isPaired() ?
+                "Mando web ya conectado. Vuelve a su pestaña en el móvil. Para emparejar otro, pulsa Renovar código." :
+                "Escanea el QR con la cámara o abre en el navegador:\n" + mobileRemote.getUrl() +
                 "\nPIN: " + mobileRemote.getPin() + "\nUsa solo una red privada de confianza. El diálogo se cerrará automáticamente al conectar.");
         instructions.setTextSize(16);
         instructions.setGravity(Gravity.CENTER);
@@ -1101,7 +1123,8 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         popup.setOutsideTouchable(true);
         popup.setAnimationStyle(0);
 
-        addMenuRow(rows, popup, "Mando móvil", this::showRemote);
+        addMenuRow(rows, popup, "Mando móvil completo", this::showNativeRemote);
+        addMenuRow(rows, popup, "Mando web (experimental)", this::showRemote);
         if (mobileRemote != null && mobileRemote.isRunning()) addMenuRow(rows, popup, "Detener mando", this::stopRemote);
         addMenuRow(rows, popup, "Buscar aplicaciones", this::askSearch);
         addMenuRow(rows, popup, "Biblioteca por categorías", this::showCategories);

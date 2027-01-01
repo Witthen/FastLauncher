@@ -42,7 +42,7 @@ import java.util.concurrent.RejectedExecutionException;
  * An explicitly enabled LAN-only remote for FastLauncher itself.
  *
  * The adapter never runs shell commands and never injects input into another app.
- * Start it only on an explicit user action; close it in Activity.onPause().
+ * Start it only on an explicit user action; close it on explicit stop, expiry or Activity destruction.
  * HTTP is intentionally local, not encrypted: use a trusted private network.
  */
 final class MobileRemoteServer implements AutoCloseable {
@@ -143,6 +143,7 @@ final class MobileRemoteServer implements AutoCloseable {
     String getUrl() { return origin; }
     String getPin() { return pin; }
     boolean isRunning() { return !closed; }
+    boolean isPaired() { return token != null; }
     boolean isExpired() {
         long now = System.nanoTime();
         return token == null ? now - pinCreated >= PIN_DURATION : now - lastUse >= IDLE_DURATION;
@@ -243,24 +244,26 @@ final class MobileRemoteServer implements AutoCloseable {
         }
         if (!method.equals("POST")) throw new BadRequest(405, "Method not allowed");
         final boolean nativeForm = path.startsWith("/form/");
-        final String route = nativeForm ? path.substring(5) : path;
-        if (!route.equals("/pair") && !route.equals("/key") && !route.equals("/search")) {
+        final boolean quickForm = path.startsWith("/quick/");
+        final boolean encodedForm = nativeForm || quickForm;
+        final String route = nativeForm ? path.substring(5) : quickForm ? path.substring(6) : path;
+        if (!route.equals("/pair") && !route.equals("/key") && !route.equals("/search") && !route.equals("/resume")) {
             throw new BadRequest(404, "Not found");
         }
         String contentType = headers.getOrDefault("content-type", "");
         String mediaType = contentType.split(";", 2)[0].trim();
-        if (nativeForm ? !mediaType.equalsIgnoreCase("application/x-www-form-urlencoded")
+        if (encodedForm ? !mediaType.equalsIgnoreCase("application/x-www-form-urlencoded")
                        : !mediaType.equalsIgnoreCase("text/plain")) {
             throw new BadRequest(415, "Unsupported content type");
         }
-        String raw = body(socket, input, deadline, headers.get("content-length"), nativeForm ? 2048 : MAX_BODY);
-        Map<String, String> form = nativeForm ? decodeForm(raw) : null;
-        if (nativeForm && (form.size() != (route.equals("/pair") ? 1 : 2)
+        String raw = body(socket, input, deadline, headers.get("content-length"), encodedForm ? 2048 : MAX_BODY);
+        Map<String, String> form = encodedForm ? decodeForm(raw) : null;
+        if (encodedForm && (form.size() != (route.equals("/pair") ? 1 : 2)
                 || !form.containsKey("value") || (!route.equals("/pair") && !form.containsKey("token")))) {
             throw new BadRequest(400, "Invalid form");
         }
-        final String value = nativeForm ? form.get("value") : raw;
-        final String auth = nativeForm ? "Bearer " + form.get("token") : headers.get("authorization");
+        final String value = encodedForm ? form.get("value") : raw;
+        final String auth = encodedForm ? "Bearer " + form.get("token") : headers.get("authorization");
         synchronized (stateLock) {
             if (closed) return;
             long now = System.nanoTime();
@@ -284,20 +287,33 @@ final class MobileRemoteServer implements AutoCloseable {
                     || !constantEquals("Bearer " + token, auth)) {
                 throw new BadRequest(401, "Vuelve a emparejar el mando desde la TV.");
             }
+            if (route.equals("/resume")) {
+                lastUse = now;
+                respond(socket, 200, nativeForm ? "text/html" : "text/plain", nativeForm ? page(token, false) : "OK");
+                return;
+            }
             if (!allow(commands, now, SECOND, 15)) throw new BadRequest(429, "Demasiadas pulsaciones");
             if (route.equals("/key")) {
                 if (!(value.equals("UP") || value.equals("DOWN") || value.equals("LEFT")
                         || value.equals("RIGHT") || value.equals("OK") || value.equals("BACK") || value.equals("HOME"))) {
                     throw new BadRequest(400, "Invalid key");
                 }
-                executeControl(() -> listener.onKey(value));
+                try { executeControl(() -> listener.onKey(value)); }
+                catch (BadRequest e) {
+                    if (!nativeForm) throw e;
+                    respond(socket, e.status, "text/html", page(token, true, e.getMessage())); return;
+                }
             } else {
                 if (value.codePointCount(0, value.length()) > 120
                         || value.codePoints().anyMatch(c -> Character.isISOControl(c)
                         || Character.getType(c) == Character.FORMAT || c == 0x2028 || c == 0x2029)) {
                     throw new BadRequest(400, "Invalid search");
                 }
-                executeControl(() -> listener.onSearch(value));
+                try { executeControl(() -> listener.onSearch(value)); }
+                catch (BadRequest e) {
+                    if (!nativeForm) throw e;
+                    respond(socket, e.status, "text/html", page(token, true, e.getMessage())); return;
+                }
             }
             lastUse = now;
             respond(socket, 200, nativeForm ? "text/html" : "text/plain", nativeForm ? page(token, true) : "OK");
@@ -472,8 +488,14 @@ final class MobileRemoteServer implements AutoCloseable {
     // Native form navigation is the baseline; no Fetch, cookies, or JavaScript
     // are required. XHR only progressively enhances the directional/search controls.
     private static String page(String session, boolean nativeMode) {
+        return page(session, nativeMode, "Conectado");
+    }
+    private static String page(String session, boolean nativeMode, String message) {
+        // Messages come only from the fixed server error strings, not user input.
+        String safe = message.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
         return PAGE_HEAD + (session == null ? PAIR_FORM : REMOTE_FORM.replace("TOKEN_PLACEHOLDER", session)
-                .replace("NATIVE_MODE_PLACEHOLDER", nativeMode ? "checked" : "")) + PAGE_END;
+                .replace("NATIVE_MODE_PLACEHOLDER", nativeMode ? "checked" : "")
+                .replace("STATUS_PLACEHOLDER", safe)) + PAGE_END;
     }
 
     private static final String PAGE_HEAD = """
@@ -508,6 +530,12 @@ final class MobileRemoteServer implements AutoCloseable {
         <input id="pin" name="value" inputmode="numeric" pattern="[0-9]{6}" maxlength="6"
         autocomplete="off" required placeholder="000000"><button class="primary">Conectar</button>
         </form><small>Usa una red Wi-Fi de confianza. La conexión es local, no cifrada.</small></section>
+        <script>(function(){try{var token=sessionStorage.getItem('fastlauncher_session');
+        if(!token||!/^[a-f0-9]{64}$/.test(token))return;
+        sessionStorage.removeItem('fastlauncher_session');
+        var f=document.createElement('form');f.method='post';f.action='/form/resume';
+        ['token','value'].forEach(function(k){var i=document.createElement('input');i.type='hidden';i.name=k;i.value=k==='token'?token:'';f.appendChild(i);});
+        document.body.appendChild(f);f.submit();}catch(e){}})();</script>
         """;
     private static final String REMOTE_FORM = """
         <section class="card" id="remote">
@@ -526,10 +554,11 @@ final class MobileRemoteServer implements AutoCloseable {
         aria-label="Buscar aplicaciones" autocomplete="off"><button class="primary">Buscar en TV</button></form>
         <label class="mode"><input type="checkbox" id="native" NATIVE_MODE_PLACEHOLDER> Modo compatible (sin peticiones rápidas)</label>
         <small>Controla FastLauncher mientras esté abierto. Para introducir texto y navegar dentro de otras apps, utiliza el mando nativo de Google TV o Google Home.</small></section>
-        <div id="status" role="status" aria-live="polite">Conectado</div>
+        <div id="status" role="status" aria-live="polite">STATUS_PLACEHOLDER</div>
         <script>
         (function(){
           var nativeMode=document.getElementById('native'), status=document.getElementById('status'), busy=false, queue=[];
+          try{sessionStorage.setItem('fastlauncher_session',document.querySelector('input[name=token]').value);}catch(e){}
           function send(event,form,value){
             if(nativeMode.checked || !window.XMLHttpRequest)return;
             event.preventDefault();
@@ -543,11 +572,10 @@ final class MobileRemoteServer implements AutoCloseable {
             var req=new XMLHttpRequest();
             function failed(){busy=false;queue=[];nativeMode.checked=true;status.textContent='Conexión rápida no disponible. Pulsa de nuevo para usar el modo compatible.';}
             try{
-              req.open('POST',form.getAttribute('data-route'),true);req.timeout=5000;
-              req.setRequestHeader('Content-Type','text/plain;charset=UTF-8');
-              req.setRequestHeader('Authorization','Bearer '+form.elements.token.value);
+              req.open('POST','/quick'+form.getAttribute('data-route'),true);req.timeout=5000;
+              req.setRequestHeader('Content-Type','application/x-www-form-urlencoded');
               req.onload=function(){busy=false;status.textContent=req.status===200?'Conectado':req.responseText;if(req.status!==200)queue=[];pump();};
-              req.onerror=failed;req.ontimeout=failed;req.onabort=failed;req.send(value);
+              req.onerror=failed;req.ontimeout=failed;req.onabort=failed;req.send('token='+encodeURIComponent(form.elements.token.value)+'&value='+encodeURIComponent(value));
             }catch(e){failed();}
           }
           var buttons=document.querySelectorAll('.pad button');

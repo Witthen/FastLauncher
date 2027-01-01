@@ -141,13 +141,15 @@ public class MobileRemoteServerTest {
             focus.set(false);
             check(request(n, "POST", "/key", "RIGHT", nativeToken, nh, n.toString()).status == 409, "unfocused input rejected");
             focus.set(true);
+            check(form(n, "/quick/key", "token=" + nativeToken + "&value=RIGHT", n.toString()).body.equals("OK"), "simple form XHR command");
+            check(form(n, "/form/resume", "token=" + nativeToken + "&value=", n.toString()).status == 200, "resume paired session");
             check(form(n, "/form/key", "token=bad&value=UP", n.toString()).status == 401, "native bad token");
             Reply nativeKey = form(n, "/form/key", "token=" + nativeToken + "&value=LEFT", n.toString());
             check(nativeKey.status == 200 && nativeKey.body.contains("id=\"native\" checked"), "native key and sticky compatibility");
             check(form(n, "/form/search", "token=" + nativeToken + "&value=canci%C3%B3n+%26+TV", n.toString()).status == 200,
                     "native UTF-8 search");
             check(form(n, "/form/key", "token=" + nativeToken + "&value=SHELL", n.toString()).status == 400, "native no shell");
-            check(formDelivered.equals(List.of("key:LEFT", "search:canción & TV")), "native callbacks exactly once");
+            check(formDelivered.equals(List.of("key:RIGHT", "key:LEFT", "search:canción & TV")), "native callbacks exactly once");
         }
         System.out.println("Mobile remote: " + assertions + " assertions passed (real LAN-address sockets)");
     }
