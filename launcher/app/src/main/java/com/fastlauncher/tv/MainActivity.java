@@ -187,6 +187,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
 
         // El dock queda abajo; la rejilla queda fuera hasta pulsar Abajo.
         grid.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            if (r-l != or-ol) grid.post(this::updateEmpty);
             int h = b - t;
             int dockRow = (int) ((145 + 6 + 12) * density);   // item height plus DockDecoration offsets
             int want = libraryMode ? (int)(12*density) : Math.max(0, h - dockRow - (int) (30 * density));
@@ -222,6 +223,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         btnSettings.setOnClickListener(v -> showLauncherSettings());
         findViewById(R.id.btnLibrary).setOnClickListener(v -> { if (libraryMode) showHome(); else showLibrary(""); });
         findViewById(R.id.btnSearch).setOnClickListener(v -> askSearch());
+        findViewById(R.id.btnLibrary).setOnLongClickListener(v -> { showCategories(); return true; });
         appChanges = new android.content.BroadcastReceiver() {
             @Override public void onReceive(Context c, Intent i) { adapter.refresh(MainActivity.this::updateEmpty); }
         };
@@ -245,6 +247,8 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         };
         btnInputs.setOnKeyListener(pillKeys);
         btnWifi.setOnKeyListener(pillKeys);
+        findViewById(R.id.btnLibrary).setOnKeyListener(pillKeys);
+        findViewById(R.id.btnSearch).setOnKeyListener(pillKeys);
         btnTools.setOnKeyListener(pillKeys);
         btnSettings.setOnKeyListener(pillKeys);
 
@@ -343,6 +347,13 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
     }
 
     private void updateEmpty() {
+        int count = adapter.getItemCount();
+        int spans = libraryMode ? COLUMNS : Math.max(1,Math.min(COLUMNS,count));
+        GridLayoutManager lm = (GridLayoutManager) grid.getLayoutManager();
+        if (lm.getSpanCount() != spans) lm.setSpanCount(spans);
+        int horizontal = libraryMode ? 0 : Math.max(0, grid.getWidth() * (COLUMNS-spans) / (2*COLUMNS));
+        if (grid.getPaddingLeft() != horizontal || grid.getPaddingRight() != horizontal)
+            grid.setPadding(horizontal,grid.getPaddingTop(),horizontal,grid.getPaddingBottom());
         emptyHint.setVisibility(adapter.getItemCount() == 0 ? View.VISIBLE : View.GONE);
         emptyHint.setText(libraryMode ? "No hay aplicaciones que coincidan" : "Añade favoritos desde Todas las apps (mantén OK)");
     }
@@ -356,12 +367,24 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         libraryTitle.setText(all ? (searchQuery.isEmpty() ? "Todas las apps" : "Buscar: " + searchQuery) : "Favoritos");
         libraryTitle.setVisibility(all ? View.GONE : View.VISIBLE);
         ((TextView)findViewById(R.id.btnLibrary)).setText(all ? "Inicio" : "Apps");
+        findViewById(R.id.btnLibrary).setContentDescription(all ? "Volver al inicio" : "Todas las apps");
         ((TextView)findViewById(R.id.btnSearch)).setContentDescription(searchQuery.isEmpty() ? "Buscar" : "Buscar: " + searchQuery);
         adapter.setMode(all, searchQuery); updateEmpty();
         grid.scrollToPosition(0); grid.post(() -> focusTile(0));
     }
     private void showLibrary(String query) { changeMode(true, query); }
     private void showHome() { changeMode(false, ""); }
+    private void showCategories() {
+        String[] names = {"Todas las apps","Recientes","Juegos","Música y audio","Vídeo","Otras"};
+        int[] types = {-10,-11,0,1,2,-12};
+        new android.app.AlertDialog.Builder(this).setTitle("Biblioteca")
+            .setItems(names,(d,i)-> {
+                showLibrary("");
+                adapter.setCategory(types[i]);
+                updateEmpty(); grid.post(() -> focusTile(0));
+                ((TextView)findViewById(R.id.btnLibrary)).setContentDescription("Inicio · " + names[i]);
+            }).setNegativeButton("Cancelar",null).show();
+    }
     private void askSearch() {
         android.widget.EditText field = new android.widget.EditText(this);
         field.setSingleLine(true); field.setText(searchQuery); field.setHint("Nombre de la app");
@@ -1063,6 +1086,7 @@ public class MainActivity extends Activity implements AppAdapter.TileListener {
         addMenuRow(rows, popup, "Mando móvil", this::showRemote);
         if (mobileRemote != null && mobileRemote.isRunning()) addMenuRow(rows, popup, "Detener mando", this::stopRemote);
         addMenuRow(rows, popup, "Buscar aplicaciones", this::askSearch);
+        addMenuRow(rows, popup, "Biblioteca por categorías", this::showCategories);
         if (playingCtrl != null) {
             addMenuRow(rows, popup, getString(R.string.pause_media), () -> {
                 try {

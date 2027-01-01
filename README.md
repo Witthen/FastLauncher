@@ -3,7 +3,7 @@ Launcher ligero de Android TV / Google TV (Android 8+). Interfaz de TV, mando D-
 
 ## Novedades
 - Inicio Glass con paisaje vectorial original, dock translúcido, reloj, foco visible y favoritos personalizables.
-- Apps abre la biblioteca alfabética; Buscar filtra por nombre o paquete. Abajo desde el dock abre la biblioteca; Atrás vuelve a Inicio.
+- Apps abre la biblioteca alfabética; Buscar filtra por nombre o paquete. Abajo desde el dock abre la biblioteca; Atrás vuelve a Inicio. Mantén Apps o abre Herramientas → Biblioteca por categorías para elegir juegos, audio, vídeo, otras y recientes (solo apps abiertas desde el launcher).
 - Mantén OK sobre una app para fijarla, ordenarla, quitarla del dock u ocultarla. Ajustes permite recuperar las ocultas.
 - Ajustes: 3–6 columnas, modo ligero, fondo personalizado desde un selector de archivos (si disponible), y tiempo opcional por ciudad mediante Open-Meteo. El clima está apagado por defecto.
 - Lectura asíncrona de apps, actualización tras cambios de paquetes, sin cerrar procesos de otras aplicaciones.

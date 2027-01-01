@@ -53,14 +53,16 @@ public class AppAdapter extends RecyclerView.Adapter<AppAdapter.Holder> {
         final String pkg;
         final Drawable banner;
         final Drawable icon;
+        final int category;
         int ambient;
 
-        Entry(String label, ComponentName component, Drawable banner, Drawable icon) {
+        Entry(String label, ComponentName component, Drawable banner, Drawable icon, int category) {
             this.label = label;
             this.component = component;
             this.pkg = component.getPackageName();
             this.banner = banner;
             this.icon = icon;
+            this.category = category;
         }
     }
 
@@ -77,6 +79,7 @@ public class AppAdapter extends RecyclerView.Adapter<AppAdapter.Holder> {
     private List<Entry> cached = new ArrayList<>();
     private boolean library = false;
     private String filter = "";
+    private int category = -10; // all, -11 recent, -12 other
     private final java.util.concurrent.ExecutorService scanner = java.util.concurrent.Executors.newSingleThreadExecutor();
     private boolean closed;
     void close() { closed = true; scanner.shutdownNow(); }
@@ -94,10 +97,18 @@ public class AppAdapter extends RecyclerView.Adapter<AppAdapter.Holder> {
     }
     void setMode(boolean all, String query) {
         library = all;
+        category = -10;
         filter = query == null ? "" : query.trim().toLowerCase(java.util.Locale.ROOT);
         reload();
     }
 
+    void setCategory(int type) {
+        library = true; filter = ""; category = type; reload();
+    }
+    private List<String> recent() {
+        return new ArrayList<>(Arrays.asList(ctx.getSharedPreferences("launcher", Context.MODE_PRIVATE)
+            .getString("recent_apps","").split(",")));
+    }
     AppAdapter(Context ctx, TileListener listener, int dockSize) {
         this.ctx = ctx;
         this.listener = listener;
@@ -143,14 +154,20 @@ public class AppAdapter extends RecyclerView.Adapter<AppAdapter.Holder> {
         hidden.addAll(ctx.getSharedPreferences("launcher", Context.MODE_PRIVATE)
                 .getStringSet("user_hidden", Collections.emptySet()));
         List<Entry> fresh = new ArrayList<>();
+        List<String> recent = recent();
         for (Entry e : cached) {
             if (hidden.contains(e.pkg)) continue;
             if (!library && !favourites.contains(e.pkg)) continue;
+            if (category == -11 && !recent.contains(e.pkg)) continue;
+            if (category == -12 && (e.category == 0 || e.category == 1 || e.category == 2)) continue;
+            if (category >= 0 && category != e.category) continue;
             if (!filter.isEmpty() && !e.label.toLowerCase(java.util.Locale.ROOT).contains(filter)
                     && !e.pkg.contains(filter)) continue;
             fresh.add(e);
         }
         Collections.sort(fresh, (a, b) -> {
+            if (category == -11) return Integer.compare(recent.indexOf(a.pkg),recent.indexOf(b.pkg));
+            if (library) return a.label.compareToIgnoreCase(b.label);
             int fa = favourites.indexOf(a.pkg), fb = favourites.indexOf(b.pkg);
             if (fa >= 0 || fb >= 0) {
                 if (fa < 0) return 1;
@@ -181,7 +198,7 @@ public class AppAdapter extends RecyclerView.Adapter<AppAdapter.Holder> {
             if (banner == null) banner = ri.activityInfo.applicationInfo.loadBanner(pm);
             Drawable icon = ri.loadIcon(pm);
             String label = String.valueOf(ri.loadLabel(pm));
-            fresh.add(new Entry(label, new ComponentName(pkg, ri.activityInfo.name), banner, icon));
+            fresh.add(new Entry(label, new ComponentName(pkg, ri.activityInfo.name), banner, icon, ri.activityInfo.applicationInfo.category));
         }
         return fresh;
     }
@@ -246,6 +263,11 @@ public class AppAdapter extends RecyclerView.Adapter<AppAdapter.Holder> {
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED);
         try {
             ctx.startActivity(i);
+            List<String> recent = recent();
+            recent.remove(""); recent.remove(e.pkg); recent.add(0,e.pkg);
+            while (recent.size() > 12) recent.remove(recent.size()-1);
+            ctx.getSharedPreferences("launcher", Context.MODE_PRIVATE).edit()
+                .putString("recent_apps",TextUtils.join(",",recent)).apply();
         } catch (Exception ex) {
             Toast.makeText(ctx, ctx.getString(R.string.cant_open, e.label), Toast.LENGTH_SHORT).show();
         }
