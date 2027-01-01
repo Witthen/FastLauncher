@@ -18,6 +18,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.URLDecoder;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
@@ -30,6 +31,11 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.RejectedExecutionException;
 
 /**
  * An explicitly enabled LAN-only remote for FastLauncher itself.
@@ -64,8 +70,17 @@ final class MobileRemoteServer implements AutoCloseable {
     private final ArrayDeque<Long> attempts = new ArrayDeque<>();
     private final ArrayDeque<Long> commands = new ArrayDeque<>();
     private volatile boolean closed;
-    private volatile Socket current;
-    // Accessed only by the single server thread.
+    private final Set<Socket> clients = ConcurrentHashMap.newKeySet();
+    // At most three active requests, without an unbounded queue. Avoid a browser's
+    // speculative idle connection blocking a subsequent real request.
+    private final ThreadPoolExecutor workers = new ThreadPoolExecutor(0, 3, 5,
+            TimeUnit.SECONDS, new SynchronousQueue<>(), task -> {
+                Thread t = new Thread(task, "FastLauncher-LAN-Request");
+                t.setDaemon(true);
+                return t;
+            });
+    private final Object stateLock = new Object();
+    // Pairing and command state is serialized by stateLock.
     private String token;
     private InetAddress pairedAddress;
     private long lastUse;
@@ -129,38 +144,49 @@ final class MobileRemoteServer implements AutoCloseable {
     @Override public void close() {
         closed = true;
         try { server.close(); } catch (IOException ignored) { }
-        Socket socket = current;
-        if (socket != null) {
+        for (Socket socket : clients) {
             try { socket.close(); } catch (IOException ignored) { }
         }
+        workers.shutdownNow();
     }
 
     private void serve() {
         try {
             while (!closed) {
-                try (Socket socket = server.accept()) {
-                    current = socket;
-                    if (closed) continue;
-                    if (!(socket.getInetAddress() instanceof Inet4Address)
-                            || !sameSubnet(local, (Inet4Address) socket.getInetAddress(), prefix)) {
-                        continue;
-                    }
-                    try {
-                        handle(socket);
-                    } catch (BadRequest malformed) {
-                        try { respond(socket, malformed.status, "text/plain", malformed.getMessage()); }
-                        catch (IOException ignored) { }
-                    } catch (IOException ignored) {
-                        // Normal when a browser navigates away or when close() cancels a request.
-                    } finally {
-                        current = null;
-                    }
+                Socket socket = server.accept();
+                if (closed || !(socket.getInetAddress() instanceof Inet4Address)
+                        || !sameSubnet(local, (Inet4Address) socket.getInetAddress(), prefix)) {
+                    socket.close();
+                    continue;
+                }
+                clients.add(socket);
+                try {
+                    workers.execute(() -> serveClient(socket));
+                } catch (RejectedExecutionException full) {
+                    clients.remove(socket);
+                    socket.close();
                 }
             }
         } catch (IOException ignored) {
             // The listener has been closed or is no longer available.
         } finally {
             close();
+        }
+    }
+
+    private void serveClient(Socket socket) {
+        try (Socket client = socket) {
+            if (closed) return;
+            try {
+                handle(client);
+            } catch (BadRequest malformed) {
+                try { respond(client, malformed.status, "text/plain", malformed.getMessage()); }
+                catch (IOException ignored) { }
+            }
+        } catch (IOException ignored) {
+            // A mobile browser can navigate away or speculatively open and close a socket.
+        } finally {
+            clients.remove(socket);
         }
     }
 
@@ -178,7 +204,7 @@ final class MobileRemoteServer implements AutoCloseable {
             String h = line(socket, input, deadline);
             if (h.isEmpty()) break;
             bytes += h.length() + 2;
-            if (++count > 32 || bytes > MAX_HEADERS) throw new BadRequest(431, "Headers too large");
+            if (++count > 48 || bytes > MAX_HEADERS) throw new BadRequest(431, "Headers too large");
             int colon = h.indexOf(':');
             if (colon <= 0) throw new BadRequest(400, "Invalid header");
             String name = h.substring(0, colon).toLowerCase(Locale.US);
@@ -193,6 +219,10 @@ final class MobileRemoteServer implements AutoCloseable {
         if (requestOrigin != null && !origin.equals(requestOrigin)) {
             throw new BadRequest(403, "Invalid origin");
         }
+        String fetchSite = headers.get("sec-fetch-site");
+        if ("cross-site".equalsIgnoreCase(fetchSite) || "same-site".equalsIgnoreCase(fetchSite)) {
+            throw new BadRequest(403, "Invalid request site");
+        }
         if (headers.containsKey("transfer-encoding")) {
             throw new BadRequest(400, "Transfer encoding not supported");
         }
@@ -200,63 +230,85 @@ final class MobileRemoteServer implements AutoCloseable {
             if (headers.containsKey("content-length") && !"0".equals(headers.get("content-length"))) {
                 throw new BadRequest(400, "Unexpected body");
             }
-            respond(socket, 200, "text/html", PAGE);
+            respond(socket, 200, "text/html", page(null, false));
             return;
         }
         if (!method.equals("POST")) throw new BadRequest(405, "Method not allowed");
-        if (!path.equals("/pair") && !path.equals("/key") && !path.equals("/search")) {
+        final boolean nativeForm = path.startsWith("/form/");
+        final String route = nativeForm ? path.substring(5) : path;
+        if (!route.equals("/pair") && !route.equals("/key") && !route.equals("/search")) {
             throw new BadRequest(404, "Not found");
         }
         String contentType = headers.getOrDefault("content-type", "");
-        if (!contentType.equalsIgnoreCase("text/plain;charset=UTF-8")
-                && !contentType.equalsIgnoreCase("text/plain; charset=UTF-8")
-                && !contentType.equalsIgnoreCase("text/plain")) {
+        String mediaType = contentType.split(";", 2)[0].trim();
+        if (nativeForm ? !mediaType.equalsIgnoreCase("application/x-www-form-urlencoded")
+                       : !mediaType.equalsIgnoreCase("text/plain")) {
             throw new BadRequest(415, "Unsupported content type");
         }
-        // Authenticated control POSTs must also be exact same origin for a web browser.
-        // A non-browser HTTP client can omit Origin but still needs the pairing secret.
-        String body = body(socket, input, deadline, headers.get("content-length"));
-        long now = System.nanoTime();
-        if (path.equals("/pair")) {
-            if (token != null || now - pinCreated >= PIN_DURATION) {
-                throw new BadRequest(403, "Restart the remote on the TV to pair.");
+        String raw = body(socket, input, deadline, headers.get("content-length"), nativeForm ? 2048 : MAX_BODY);
+        Map<String, String> form = nativeForm ? decodeForm(raw) : null;
+        if (nativeForm && (form.size() != (route.equals("/pair") ? 1 : 2)
+                || !form.containsKey("value") || (!route.equals("/pair") && !form.containsKey("token")))) {
+            throw new BadRequest(400, "Invalid form");
+        }
+        final String value = nativeForm ? form.get("value") : raw;
+        final String auth = nativeForm ? "Bearer " + form.get("token") : headers.get("authorization");
+        synchronized (stateLock) {
+            if (closed) return;
+            long now = System.nanoTime();
+            if (route.equals("/pair")) {
+                if (token != null || now - pinCreated >= PIN_DURATION) {
+                    throw new BadRequest(403, "Reinicia el mando en la TV para emparejarlo.");
+                }
+                if (!allow(attempts, now, MINUTE, 5)) {
+                    throw new BadRequest(429, "Demasiados intentos. Espera un minuto.");
+                }
+                if (!constantEquals(pin, value)) throw new BadRequest(401, "PIN incorrecto");
+                token = newToken();
+                pairedAddress = socket.getInetAddress();
+                lastUse = now;
+                respond(socket, 200, nativeForm ? "text/html" : "text/plain", nativeForm ? page(token, false) : token);
+                return;
             }
-            if (!allow(attempts, now, MINUTE, 5)) {
-                throw new BadRequest(429, "Too many attempts. Wait a minute.");
+            if (token == null || now - lastUse >= IDLE_DURATION
+                    || !pairedAddress.equals(socket.getInetAddress())
+                    || !constantEquals("Bearer " + token, auth)) {
+                throw new BadRequest(401, "Vuelve a emparejar el mando desde la TV.");
             }
-            if (!constantEquals(pin, body)) throw new BadRequest(401, "Incorrect PIN");
-            token = newToken();
-            pairedAddress = socket.getInetAddress();
+            if (!allow(commands, now, SECOND, 15)) throw new BadRequest(429, "Demasiadas pulsaciones");
+            if (route.equals("/key")) {
+                if (!(value.equals("UP") || value.equals("DOWN") || value.equals("LEFT")
+                        || value.equals("RIGHT") || value.equals("OK") || value.equals("BACK"))) {
+                    throw new BadRequest(400, "Invalid key");
+                }
+                dispatch.execute(() -> { if (!closed) listener.onKey(value); });
+            } else {
+                if (value.codePointCount(0, value.length()) > 120
+                        || value.codePoints().anyMatch(c -> Character.isISOControl(c)
+                        || Character.getType(c) == Character.FORMAT || c == 0x2028 || c == 0x2029)) {
+                    throw new BadRequest(400, "Invalid search");
+                }
+                dispatch.execute(() -> { if (!closed) listener.onSearch(value); });
+            }
             lastUse = now;
-            respond(socket, 200, "text/plain", token);
-            return;
+            respond(socket, 200, nativeForm ? "text/html" : "text/plain", nativeForm ? page(token, true) : "OK");
         }
-        if (token == null || now - lastUse >= IDLE_DURATION
-                || !pairedAddress.equals(socket.getInetAddress())
-                || !constantEquals("Bearer " + token, headers.get("authorization"))) {
-            throw new BadRequest(401, "Pair again: restart the remote on the TV.");
-        }
-        if (!allow(commands, now, SECOND, 15)) {
-            throw new BadRequest(429, "Slow down");
-        }
-        if (path.equals("/key")) {
-            if (!(body.equals("UP") || body.equals("DOWN") || body.equals("LEFT")
-                    || body.equals("RIGHT") || body.equals("OK") || body.equals("BACK"))) {
-                throw new BadRequest(400, "Invalid key");
+    }
+
+    private static Map<String, String> decodeForm(String raw) throws BadRequest {
+        Map<String, String> values = new HashMap<>();
+        try {
+            for (String part : raw.split("&", -1)) {
+                int sep = part.indexOf('=');
+                if (sep <= 0 || values.size() >= 2) throw new IllegalArgumentException();
+                String key = URLDecoder.decode(part.substring(0, sep), "UTF-8");
+                String value = URLDecoder.decode(part.substring(sep + 1), "UTF-8");
+                if (values.put(key, value) != null) throw new IllegalArgumentException();
             }
-            dispatch.execute(() -> { if (!closed) listener.onKey(body); });
-        } else {
-            // Only printable text into launcher search; no special keys, line breaks or shell use.
-            if (body.codePointCount(0, body.length()) > 120
-                    || body.codePoints().anyMatch(c -> Character.isISOControl(c)
-                    || Character.getType(c) == Character.FORMAT
-                    || c == 0x2028 || c == 0x2029)) {
-                throw new BadRequest(400, "Invalid search");
-            }
-            dispatch.execute(() -> { if (!closed) listener.onSearch(body); });
+        } catch (Exception malformed) {
+            throw new BadRequest(400, "Invalid form encoding");
         }
-        lastUse = now;
-        respond(socket, 200, "text/plain", "OK");
+        return values;
     }
 
     private static boolean allow(ArrayDeque<Long> times, long now, long window, int limit) {
@@ -325,7 +377,7 @@ final class MobileRemoteServer implements AutoCloseable {
         throw new BadRequest(431, "Line too long");
     }
 
-    private static String body(Socket socket, InputStream input, long deadline, String length)
+    private static String body(Socket socket, InputStream input, long deadline, String length, int maxBody)
             throws IOException, BadRequest {
         int n;
         try {
@@ -334,7 +386,7 @@ final class MobileRemoteServer implements AutoCloseable {
         } catch (NumberFormatException e) {
             throw new BadRequest(400, "Invalid body length");
         }
-        if (n > MAX_BODY) throw new BadRequest(413, "Request too large");
+        if (n > maxBody) throw new BadRequest(413, "Request too large");
         byte[] bytes = new byte[n];
         int offset = 0;
         while (offset < n) {
@@ -371,10 +423,10 @@ final class MobileRemoteServer implements AutoCloseable {
         String header = "HTTP/1.1 " + code + " " + reason + "\r\n"
                 + "Content-Type: " + type + "; charset=utf-8\r\n"
                 + "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
-                + "X-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n"
+                + "X-Frame-Options: DENY\r\nReferrer-Policy: same-origin\r\n"
                 + "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; "
                 + "style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; "
-                + "frame-ancestors 'none'; form-action 'none'\r\n"
+                + "frame-ancestors 'none'; form-action 'self'\r\n"
                 + "Connection: close\r\nContent-Length: " + bytes.length + "\r\n\r\n";
         OutputStream out = socket.getOutputStream();
         out.write(header.getBytes(StandardCharsets.US_ASCII));
@@ -387,73 +439,87 @@ final class MobileRemoteServer implements AutoCloseable {
         BadRequest(int status, String message) { super(message); this.status = status; }
     }
 
-    private static final String PAGE = """
+    // Native form navigation is the baseline; no Fetch, cookies, or JavaScript
+    // are required. XHR only progressively enhances the directional/search controls.
+    private static String page(String session, boolean nativeMode) {
+        return PAGE_HEAD + (session == null ? PAIR_FORM : REMOTE_FORM.replace("TOKEN_PLACEHOLDER", session)
+                .replace("NATIVE_MODE_PLACEHOLDER", nativeMode ? "checked" : "")) + PAGE_END;
+    }
+
+    private static final String PAGE_HEAD = """
         <!doctype html>
-        <html lang="es"><meta charset="utf-8"><meta name="viewport"
+        <html lang="es"><head><meta charset="utf-8"><meta name="viewport"
         content="width=device-width,initial-scale=1,viewport-fit=cover">
         <title>FastLauncher · Mando</title>
         <style>
         *{box-sizing:border-box}body{margin:0;background:#111827;color:#f8fafc;
-        font:16px system-ui,sans-serif;min-height:100vh;padding:20px;overscroll-behavior:none}
+        font:16px system-ui,sans-serif;min-height:100vh;padding:20px;
+        padding:max(20px,env(safe-area-inset-top)) 20px max(20px,env(safe-area-inset-bottom));overscroll-behavior:none}
         main{max-width:440px;margin:auto}h1{font-size:28px;letter-spacing:-.8px;margin:12px 0 6px}
         p{color:#cbd5e1;line-height:1.55}.card{background:#1e293b;border:1px solid #334155;
         border-radius:24px;padding:20px;margin-top:18px}button,input{font:inherit;border:0;border-radius:14px}
-        input{width:100%;padding:16px;background:#0f172a;color:white;border:1px solid #475569}
+        input:not([type=hidden]){width:100%;padding:16px;background:#0f172a;color:white;border:1px solid #475569}
         button{color:white;background:#334155;min-height:58px;padding:12px;touch-action:manipulation;
         cursor:pointer;font-weight:600}button:active{background:#6366f1}button:focus-visible,
         input:focus-visible{outline:3px solid #a5b4fc;outline-offset:3px}
         button:disabled{opacity:.5}.primary{background:#4f46e5;width:100%;margin-top:12px}
         .pad{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-bottom:12px}
         .pad button{aspect-ratio:1;font-size:26px}.pad .centre{background:#4f46e5;font-size:20px}
-        .wide{width:100%}#status{min-height:48px;color:#cbd5e1;font-size:14px}
-        small{display:block;color:#94a3b8;line-height:1.4;margin-top:12px} [hidden]{display:none!important}
-        </style>
+        .wide{width:100%}.back{grid-column:1/-1}#status{min-height:25px;color:#cbd5e1;font-size:14px}
+        small{display:block;color:#94a3b8;line-height:1.4;margin-top:12px}a{color:#a5b4fc}
+        label.mode{display:flex;align-items:center;gap:8px;margin-top:16px;color:#cbd5e1}
+        label.mode input{width:auto;padding:0}
+        </style></head><body>
         <main><h1>FastLauncher</h1><p>Mando del launcher · Red local</p>
-        <section id="pairing" class="card">
+        """;
+    private static final String PAIR_FORM = """
+        <section class="card"><form method="post" action="/form/pair" accept-charset="UTF-8">
         <label for="pin">Código de la TV</label><p>Introduce los seis dígitos que aparecen en la pantalla.</p>
-        <input id="pin" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="off"
-        placeholder="000000"><button id="pair" class="primary">Conectar</button>
-        <small>Usa una red Wi-Fi de confianza. La conexión es local, no cifrada.</small></section>
-        <section id="remote" hidden class="card"><div class="pad">
-        <span></span><button data-key="UP" aria-label="Arriba">↑</button><span></span>
-        <button data-key="LEFT" aria-label="Izquierda">←</button><button class="centre" data-key="OK">OK</button>
-        <button data-key="RIGHT" aria-label="Derecha">→</button><span></span>
-        <button data-key="DOWN" aria-label="Abajo">↓</button><span></span></div>
-        <button data-key="BACK" class="wide">Atrás</button>
-        <p>Buscar aplicaciones</p><form id="form"><input id="query" type="search" maxlength="120"
-        placeholder="Ej. YouTube" aria-label="Buscar aplicaciones" autocomplete="off">
-        <button class="primary">Buscar en TV</button></form>
-        <small>Controla FastLauncher mientras esté abierto. No escribe dentro de otras apps.</small>
-        </section><div id="status" role="status" aria-live="polite"></div></main>
+        <input id="pin" name="value" inputmode="numeric" pattern="[0-9]{6}" maxlength="6"
+        autocomplete="off" required placeholder="000000"><button class="primary">Conectar</button>
+        </form><small>Usa una red Wi-Fi de confianza. La conexión es local, no cifrada.</small></section>
+        """;
+    private static final String REMOTE_FORM = """
+        <section class="card" id="remote">
+        <form class="pad" method="post" action="/form/key" accept-charset="UTF-8" data-route="/key">
+        <input type="hidden" name="token" value="TOKEN_PLACEHOLDER"><span></span>
+        <button name="value" value="UP" aria-label="Arriba">↑</button><span></span>
+        <button name="value" value="LEFT" aria-label="Izquierda">←</button>
+        <button class="centre" name="value" value="OK">OK</button>
+        <button name="value" value="RIGHT" aria-label="Derecha">→</button><span></span>
+        <button name="value" value="DOWN" aria-label="Abajo">↓</button><span></span>
+        <button class="back" name="value" value="BACK">Atrás</button></form>
+        <p>Buscar aplicaciones</p><form method="post" action="/form/search" accept-charset="UTF-8" data-route="/search">
+        <input type="hidden" name="token" value="TOKEN_PLACEHOLDER">
+        <input name="value" type="search" maxlength="120" placeholder="Ej. YouTube"
+        aria-label="Buscar aplicaciones" autocomplete="off"><button class="primary">Buscar en TV</button></form>
+        <label class="mode"><input type="checkbox" id="native" NATIVE_MODE_PLACEHOLDER> Modo compatible (sin peticiones rápidas)</label>
+        <small>Controla FastLauncher mientras esté abierto. No escribe dentro de otras apps.</small></section>
+        <div id="status" role="status" aria-live="polite">Conectado</div>
         <script>
-        'use strict';let token='',busy=false;const byId=id=>document.getElementById(id);
-        const status=text=>byId('status').textContent=text;
-        async function post(path,body) {
-          const headers={'Content-Type':'text/plain;charset=UTF-8'};
-          if(token)headers.Authorization='Bearer '+token;
-          const response=await fetch(path,{method:'POST',headers,body,cache:'no-store',
-          mode:'same-origin',credentials:'omit'});
-          const value=await response.text();
-          if(!response.ok)throw new Error(value);
-          return value;
-        }
-        byId('pair').onclick=async()=>{
-          if(busy)return;const pin=byId('pin').value.trim();
-          if(!/^[0-9]{6}$/.test(pin)){status('Introduce un código de seis dígitos.');return;}
-          busy=true;byId('pair').disabled=true;
-          try{token=await post('/pair',pin);byId('pairing').hidden=true;byId('pin').value='';
-          byId('remote').hidden=false;status('Conectado');}
-          catch(e){status('No se pudo conectar: '+e.message);}
-          finally{busy=false;byId('pair').disabled=false;}
-        };
-        async function command(path,value){
-          if(!token||busy)return;busy=true;
-          try{await post(path,value);status('Conectado');}
-          catch(e){status('Sin respuesta: '+e.message);}
-          finally{busy=false;}
-        }
-        document.querySelectorAll('[data-key]').forEach(button=>button.onclick=()=>command('/key',button.dataset.key));
-        byId('form').onsubmit=e=>{e.preventDefault();command('/search',byId('query').value);};
-        </script></html>
+        (function(){
+          var nativeMode=document.getElementById('native'), status=document.getElementById('status'), busy=false;
+          function send(event,form,value){
+            if(nativeMode.checked || !window.XMLHttpRequest)return;
+            event.preventDefault();if(busy)return;busy=true;
+            var req=new XMLHttpRequest();
+            function failed(){busy=false;nativeMode.checked=true;status.textContent='Conexión rápida no disponible. Pulsa de nuevo para usar el modo compatible.';}
+            try{
+              req.open('POST',form.getAttribute('data-route'),true);req.timeout=5000;
+              req.setRequestHeader('Content-Type','text/plain;charset=UTF-8');
+              req.setRequestHeader('Authorization','Bearer '+form.elements.token.value);
+              req.onload=function(){busy=false;status.textContent=req.status===200?'Conectado':req.responseText;};
+              req.onerror=failed;req.ontimeout=failed;req.onabort=failed;req.send(value);
+            }catch(e){failed();}
+          }
+          var buttons=document.querySelectorAll('.pad button');
+          for(var i=0;i<buttons.length;i++)buttons[i].addEventListener('click',function(e){send(e,this.form,this.value);});
+          var search=document.querySelector('form[data-route="/search"]');
+          search.addEventListener('submit',function(e){send(e,search,search.elements.value.value);});
+        })();
+        </script>
+        """;
+    private static final String PAGE_END = """
+        </main></body></html>
         """;
 }

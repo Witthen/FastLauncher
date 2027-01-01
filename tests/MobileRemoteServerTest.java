@@ -106,16 +106,58 @@ public class MobileRemoteServerTest {
             check(request(second, "POST", "/pair", wrong, null, second.getAuthority(), second.toString()).status == 429,
                     "pairing throttled");
         }
+        // Native navigation must work without JavaScript, and idle speculative
+        // connections from WebKit must not monopolize the HTTP listener.
+        List<String> formDelivered = new ArrayList<>();
+        try (MobileRemoteServer nativeServer = new MobileRemoteServer(address, 24, Runnable::run,
+                new MobileRemoteServer.Listener() {
+                    public void onKey(String key) { formDelivered.add("key:" + key); }
+                    public void onSearch(String query) { formDelivered.add("search:" + query); }
+                })) {
+            URI n = URI.create(nativeServer.getUrl());
+            String nh = n.getAuthority();
+            try (Socket idle = new Socket(n.getHost(), n.getPort())) {
+                Thread.sleep(100);
+                long started = System.nanoTime();
+                Reply initial = request(n, "GET", "/", null, null, nh, null);
+                check(initial.status == 200 && initial.body.contains("action=\"/form/pair\""), "native pair form");
+                check((System.nanoTime() - started) < 2_000_000_000L, "speculative socket does not block");
+                check(initial.headers.contains("form-action 'self'"), "native same-origin form CSP");
+            }
+            check(form(n, "/form/pair", "value=" + nativeServer.getPin(), "http://attacker.example").status == 403,
+                    "native cross-origin denied");
+            check(form(n, "/form/pair", "value=bad&value=bad", n.toString()).status == 400, "duplicate form value denied");
+            Reply nativePair = form(n, "/form/pair", "value=" + nativeServer.getPin(), n.toString());
+            var matcher = java.util.regex.Pattern.compile("name=\"token\" value=\"([a-f0-9]{64})\"").matcher(nativePair.body);
+            check(nativePair.status == 200 && matcher.find(), "native pair returns HTML and token");
+            String nativeToken = matcher.group(1);
+            check(form(n, "/form/key", "token=bad&value=UP", n.toString()).status == 401, "native bad token");
+            Reply nativeKey = form(n, "/form/key", "token=" + nativeToken + "&value=LEFT", n.toString());
+            check(nativeKey.status == 200 && nativeKey.body.contains("id=\"native\" checked"), "native key and sticky compatibility");
+            check(form(n, "/form/search", "token=" + nativeToken + "&value=canci%C3%B3n+%26+TV", n.toString()).status == 200,
+                    "native UTF-8 search");
+            check(form(n, "/form/key", "token=" + nativeToken + "&value=SHELL", n.toString()).status == 400, "native no shell");
+            check(formDelivered.equals(List.of("key:LEFT", "search:canción & TV")), "native callbacks exactly once");
+        }
         System.out.println("Mobile remote: " + assertions + " assertions passed (real LAN-address sockets)");
     }
 
     private static Reply request(URI url, String method, String path, String data,
                                  String token, String host, String origin) throws IOException {
+        return request(url, method, path, data, token, host, origin, "text/plain;charset=UTF-8");
+    }
+
+    private static Reply form(URI url, String path, String data, String origin) throws IOException {
+        return request(url, "POST", path, data, null, url.getAuthority(), origin, "application/x-www-form-urlencoded");
+    }
+
+    private static Reply request(URI url, String method, String path, String data,
+                                 String token, String host, String origin, String contentType) throws IOException {
         byte[] body = data == null ? new byte[0] : data.getBytes(StandardCharsets.UTF_8);
         String h = method + " " + path + " HTTP/1.1\r\nHost: " + host + "\r\n";
         if (origin != null) h += "Origin: " + origin + "\r\n";
         if (token != null) h += "Authorization: Bearer " + token + "\r\n";
-        if (method.equals("POST")) h += "Content-Type: text/plain;charset=UTF-8\r\nContent-Length: " + body.length + "\r\n";
+        if (method.equals("POST")) h += "Content-Type: " + contentType + "\r\nContent-Length: " + body.length + "\r\n";
         h += "Connection: close\r\n\r\n";
         try (Socket socket = new Socket()) {
             socket.connect(new InetSocketAddress(url.getHost(), url.getPort()), 3000);
